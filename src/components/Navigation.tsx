@@ -68,8 +68,10 @@ const NAV_ITEMS: NavEntry[] = [
   { id: 'departments', labelKey: 'nav.departments', icon: Layers, section: 'org', authOnly: true },
   { id: 'profile', labelKey: 'nav.profile', icon: UserCircle, section: 'core', authOnly: true },
 
+  // Public directory & membership application (visible to visitors and users)
+  { id: 'members', labelKey: 'nav.members', icon: Users, section: 'org' },
+
   // Official member / internal workspace
-  { id: 'members', labelKey: 'nav.members', icon: Users, section: 'org', authOnly: true, requiredAnyPerm: ['messages.internal', 'users.read'] },
   { id: 'partners', labelKey: 'nav.partners', icon: Handshake, section: 'media', authOnly: true, requiredAnyPerm: ['messages.internal', 'users.read'] },
   { id: 'messages', labelKey: 'nav.messages', icon: MessageSquare, section: 'core', authOnly: true, requiredAnyPerm: ['messages.internal'] },
   { id: 'projects', labelKey: 'nav.projects', icon: FolderKanban, section: 'org', authOnly: true, requiredAnyPerm: ['messages.internal', 'activities.create', 'artists.update'] },
@@ -106,8 +108,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     openComposer,
     openAuthModal,
     isOnline,
-    quotaLimited,
-    clearQuotaLimited,
     pushPermission,
     enablePushNotifications,
   } = useApp();
@@ -374,24 +374,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
         {/* Scrollable Workspace Viewport */}
         <main className="flex-1 px-3 sm:px-4 py-4 sm:py-5 lg:px-8 lg:py-7 pb-24 lg:pb-10 max-w-[1440px] w-full mx-auto min-w-0 print:p-0 print:max-w-none">
-          {quotaLimited && (
-            <div className="mb-4 p-3.5 sm:p-4 rounded-xl border border-amber-500/40 bg-amber-50 dark:bg-amber-950/30 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs sm:text-sm text-amber-900 dark:text-amber-200">
-              <span>
-                {language === 'fr'
-                  ? 'Le quota quotidien gratuit de la base de données est temporairement atteint. Les données en cache restent visibles ; réessayez après la réinitialisation.'
-                  : language === 'rn'
-                    ? 'Ingano y’ububiko bwa buri musi yaheze. Amakuru abitswe araguma aboneka; subira ugerageze hanyuma.'
-                    : 'The free daily database quota has been reached. Cached data remains available — please retry after quota resets.'}
-              </span>
-              <button
-                type="button"
-                onClick={clearQuotaLimited}
-                className="self-start sm:self-center px-3 py-1.5 rounded-lg text-xs font-semibold border border-amber-500/50 hover:bg-amber-500/15 shrink-0"
-              >
-                {language === 'fr' ? 'Fermer' : 'Dismiss'}
-              </button>
-            </div>
-          )}
           {user && pushPermission === 'default' && !pushBannerDismissed && (
             <div className="mb-4 p-3 sm:px-4 rounded-xl border border-[#25D366]/35 bg-[#111B21] text-white flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs">
               <div className="flex items-center gap-2.5 min-w-0">

@@ -23,6 +23,7 @@ import {
   History,
   Lock,
   Play,
+  RefreshCw,
   RotateCcw,
   Search,
   ShieldCheck,
@@ -38,10 +39,11 @@ import { useTranslation } from 'react-i18next';
 import { useApp } from '../context/AppContext';
 import { BRAND_ASSETS } from '../lib/assets';
 import { logAccountStatusHistory, logAdminAction, pushNotification } from '../lib/audit';
+import { resetCacheAndSyncFirebase } from '../lib/cacheReset';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import { compressImageFile } from '../lib/mediaUpload';
 import { TEST_NOTIFICATION_SCENARIOS } from '../lib/pushNotifications';
-import { isQuotaExceededError, isQuotaExceededRecently, markQuotaExceeded } from '../lib/readCache';
+import { isQuotaExceededError, isQuotaExceededRecently, markFirestoreHealthy, markQuotaExceeded } from '../lib/readCache';
 import { seedClubSampleData } from '../lib/seedData';
 import { notifyLocalRecordDeleted } from '../lib/sqliteDb';
 import type {
@@ -79,6 +81,7 @@ export function AdminView() {
     canAny,
     branding,
     refreshBranding,
+    patchBrandingLocal,
     language,
     pushSoundEnabled,
     pushVolume,
@@ -122,6 +125,7 @@ export function AdminView() {
   const [statusHistory, setStatusHistory] = useState<AccountStatusHistoryItem[]>([]);
   const [auditSearch, setAuditSearch] = useState('');
   const [seeding, setSeeding] = useState(false);
+  const [resettingCache, setResettingCache] = useState(false);
 
   const [orgName, setOrgName] = useState(branding.orgName);
   const [tagline, setTagline] = useState(branding.tagline);
@@ -273,14 +277,53 @@ export function AdminView() {
     }
   };
 
+  const persistBrandingLogo = async (nextLogoUrl: string, message: string) => {
+    if (!user || !canBranding) return;
+    const nextPayload = {
+      orgName: (orgName.trim() || branding.orgName || 'UMURUNDI ART TEAM').slice(0, 100),
+      tagline: (tagline.trim() || branding.tagline || '').slice(0, 160),
+      logoUrl: nextLogoUrl || BRAND_ASSETS.logo,
+    };
+    setLogoUrl(nextPayload.logoUrl);
+    patchBrandingLocal(nextPayload);
+    try {
+      await setDoc(doc(db, 'settings', 'branding'), {
+        ...nextPayload,
+        updatedBy: user.uid,
+        updatedAt: serverTimestamp(),
+      });
+      markFirestoreHealthy();
+      await logAdminAction(
+        user.uid,
+        actorName,
+        'Updated official logo',
+        'branding',
+        nextPayload.orgName
+      ).catch(() => {});
+      toast(message, 'success');
+    } catch (error) {
+      if (isQuotaExceededError(error)) markQuotaExceeded();
+      toast(
+        langKey === 'fr'
+          ? 'Logo appliqué localement — synchronisation Firestore dès que disponible.'
+          : 'Logo applied locally — will sync to Firestore when available.',
+        'info'
+      );
+    }
+  };
+
   const handleLogoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
     setUploadingLogo(true);
     try {
       const compressed = await compressImageFile(file, 512, 150000);
-      setLogoUrl(compressed);
-      toast('Custom logo ready — click Save to apply', 'info');
+      await persistBrandingLogo(
+        compressed,
+        langKey === 'fr'
+          ? 'Logo mis à jour automatiquement partout !'
+          : 'Logo updated automatically everywhere!'
+      );
     } catch (err) {
       toast(err instanceof Error ? err.message : 'Unable to read logo image', 'error');
     } finally {
@@ -293,26 +336,46 @@ export function AdminView() {
     e.preventDefault();
     if (!user || !orgName.trim() || !canBranding) return;
     setSavingBranding(true);
+    const nextPayload = {
+      orgName: orgName.trim().slice(0, 100),
+      tagline: tagline.trim().slice(0, 160),
+      logoUrl: logoUrl || BRAND_ASSETS.logo,
+    };
+    patchBrandingLocal(nextPayload);
     try {
       await setDoc(doc(db, 'settings', 'branding'), {
-        orgName: orgName.trim().slice(0, 100),
-        tagline: tagline.trim().slice(0, 160),
-        logoUrl: logoUrl || BRAND_ASSETS.logo,
+        ...nextPayload,
         updatedBy: user.uid,
         updatedAt: serverTimestamp(),
       });
+      markFirestoreHealthy();
       await logAdminAction(
         user.uid,
         actorName,
         'Updated official branding',
         'branding',
-        orgName.trim()
+        nextPayload.orgName
+      ).catch(() => {});
+      await refreshBranding(true);
+      toast(
+        langKey === 'fr'
+          ? 'Identité visuelle et logo mis à jour partout !'
+          : 'Official organization branding updated everywhere!',
+        'success'
       );
-      await refreshBranding();
-      toast('Official organization branding updated', 'success');
       await load();
     } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, 'settings/branding');
+      if (isQuotaExceededError(error)) {
+        markQuotaExceeded();
+        toast(
+          langKey === 'fr'
+            ? 'Modifications appliquées localement — Firestore momentanément limité.'
+            : 'Branding applied locally — Firestore temporarily throttled.',
+          'info'
+        );
+      } else {
+        handleFirestoreError(error, OperationType.WRITE, 'settings/branding');
+      }
     } finally {
       setSavingBranding(false);
     }
@@ -452,15 +515,47 @@ export function AdminView() {
   };
 
   const availableTabs: { id: AdminTab; label: string; show: boolean }[] = [
-    { id: 'overview', label: 'Overview & Branding', show: true },
-    { id: 'users', label: 'Users', show: canUsers },
-    { id: 'approvals', label: `Approvals (${counts.requests})`, show: canApprovals },
-    { id: 'roles', label: 'Roles & Matrix', show: canRoles },
-    { id: 'donations', label: 'Donations', show: canDonations },
+    { id: 'overview', label: langKey === 'fr' ? 'Aperçu & Marque' : 'Overview & Branding', show: true },
+    { id: 'users', label: langKey === 'fr' ? 'Utilisateurs & Visiteurs' : 'Users & Visitors', show: canUsers },
+    { id: 'approvals', label: `${langKey === 'fr' ? 'Approbations' : 'Approvals'} (${counts.requests})`, show: canApprovals },
+    { id: 'roles', label: langKey === 'fr' ? 'Rôles & Matrice' : 'Roles & Matrix', show: canRoles },
+    { id: 'donations', label: langKey === 'fr' ? 'Dons' : 'Donations', show: canDonations },
     { id: 'uat_ai', label: 'UAT AI Center', show: canAiCenter },
-    { id: 'audit', label: 'History & Audit', show: canAudit },
-    { id: 'moderation', label: 'Moderation', show: canModerate },
+    { id: 'audit', label: langKey === 'fr' ? 'Historique & Audit' : 'History & Audit', show: canAudit },
+    { id: 'moderation', label: langKey === 'fr' ? 'Modération' : 'Moderation', show: canModerate },
   ];
+
+  const handleResetCacheAndSync = async () => {
+    setResettingCache(true);
+    const result = await resetCacheAndSyncFirebase({
+      hasUser: Boolean(user),
+      isAdmin: true,
+    });
+    setResettingCache(false);
+    if (result.status === 'synced') {
+      toast(
+        langKey === 'fr'
+          ? 'Cache réinitialisé et synchronisé avec Firebase !'
+          : 'Cache reset and synced with Firebase!',
+        'success'
+      );
+      await load();
+    } else if (result.status === 'offline') {
+      toast(
+        langKey === 'fr'
+          ? 'Hors ligne — données locales conservées en sécurité.'
+          : 'Offline — local storage preserved safely.',
+        'info'
+      );
+    } else {
+      toast(
+        langKey === 'fr'
+          ? 'Firebase momentanément limité — cache hors ligne restauré.'
+          : 'Firebase temporarily limited — offline cache restored.',
+        'info'
+      );
+    }
+  };
 
   return (
     <div className="space-y-6">
@@ -474,17 +569,34 @@ export function AdminView() {
             {t('admin.subtitle')}
           </p>
         </div>
-        {isSuperAdmin && (
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
           <button
             type="button"
-            onClick={() => void handleSeed()}
-            disabled={seeding}
-            className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg text-sm font-medium bg-[#168447] hover:bg-[#176B42] text-white whitespace-nowrap shrink-0 disabled:opacity-50"
+            onClick={() => void handleResetCacheAndSync()}
+            disabled={resettingCache}
+            className="inline-flex items-center justify-center gap-2 px-3.5 py-2.5 rounded-lg text-sm font-medium border border-neutral-300 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-[#191B1E] whitespace-nowrap shrink-0 disabled:opacity-50"
           >
-            <Database className="w-4 h-4" />
-            {seeding ? t('common.loading') : t('admin.loadSample')}
+            <RefreshCw className={`w-4 h-4 ${resettingCache ? 'animate-spin' : ''}`} />
+            {resettingCache
+              ? langKey === 'fr'
+                ? 'Sync...'
+                : 'Syncing...'
+              : langKey === 'fr'
+                ? 'Réinitialiser & Sync'
+                : 'Reset Cache & Sync'}
           </button>
-        )}
+          {isSuperAdmin && (
+            <button
+              type="button"
+              onClick={() => void handleSeed()}
+              disabled={seeding}
+              className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg text-sm font-medium bg-[#168447] hover:bg-[#176B42] text-white whitespace-nowrap shrink-0 disabled:opacity-50"
+            >
+              <Database className="w-4 h-4" />
+              {seeding ? t('common.loading') : t('admin.loadSample')}
+            </button>
+          )}
+        </div>
       </div>
 
       {/* Tab Bar */}
@@ -557,7 +669,14 @@ export function AdminView() {
                     </button>
                     <button
                       type="button"
-                      onClick={() => setLogoUrl(BRAND_ASSETS.logo)}
+                      onClick={() =>
+                        void persistBrandingLogo(
+                          BRAND_ASSETS.logo,
+                          langKey === 'fr'
+                            ? 'Logo réinitialisé automatiquement !'
+                            : 'Logo reset automatically!'
+                        )
+                      }
                       className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800 whitespace-nowrap"
                     >
                       <RotateCcw className="w-3.5 h-3.5" />

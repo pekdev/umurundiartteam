@@ -894,9 +894,9 @@ service cloud.firestore {
     // Members Public Profiles (No PII)
     match /members/{uid} {
       allow get: if isValidId(uid) && (
-        existing().status == 'active' || isOwner(uid) || isAdmin()
+        existing().status == 'active' || isOwner(uid) || canManageUsers()
       );
-      allow list: if existing().status == 'active' || isAdmin() || (isVerified() && existing().uid == request.auth.uid);
+      allow list: if existing().status == 'active' || canManageUsers() || (isVerified() && existing().uid == request.auth.uid);
       allow create: if isValidId(uid) && isValidMemberPublic(incoming()) &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time && (
@@ -924,7 +924,15 @@ service cloud.firestore {
           (isOwner(uid) && incoming().diff(existing()).affectedKeys().hasOnly([
             'displayName', 'username', 'department', 'discipline', 'bio', 'photoUrl',
             'coverPhotoUrl', 'achievements', 'privacyProfile', 'isArtist', 'lastLoginAt', 'updatedAt'
-          ]))
+          ])) ||
+          (canManageUsers() &&
+            !(existing().role in ['super_admin', 'admin']) &&
+            incoming().role == 'member' &&
+            incoming().status == 'active' &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'role', 'roleSlugs', 'department', 'discipline', 'updatedAt'
+            ]) &&
+            (!('roleSlugs' in incoming()) || incoming().roleSlugs.hasOnly(['member'])))
         );
       allow delete: if isValidId(uid) && isSuperAdmin();
 
@@ -950,9 +958,9 @@ service cloud.firestore {
     // Membership Applications
     match /membershipRequests/{requestId} {
       allow get: if isValidId(requestId) && (
-        isAdmin() || (isVerified() && existing().applicantUid == request.auth.uid)
+        canManageUsers() || (isVerified() && existing().applicantUid == request.auth.uid)
       );
-      allow list: if isAdmin() || (isVerified() && existing().applicantUid == request.auth.uid);
+      allow list: if canManageUsers() || (isVerified() && existing().applicantUid == request.auth.uid);
       allow create: if isValidId(requestId) && isValidMembershipRequest(incoming()) &&
         isVerified() &&
         incoming().applicantUid == request.auth.uid &&
@@ -961,7 +969,7 @@ service cloud.firestore {
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
       allow update: if isValidId(requestId) && isValidMembershipRequest(incoming()) &&
-        isAdmin() &&
+        canManageUsers() &&
         incoming().applicantUid == existing().applicantUid &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
@@ -1406,7 +1414,8 @@ service cloud.firestore {
         incoming().assignedBy == request.auth.uid &&
         incoming().updatedAt == request.time && (
           isSuperAdmin() ||
-          (isAdmin() && !incoming().roleSlugs.hasAny(['super_admin']))
+          (isAdmin() && !incoming().roleSlugs.hasAny(['super_admin'])) ||
+          (canManageUsers() && incoming().roleSlugs.hasOnly(['member']))
         );
       allow delete: if isValidId(uid) && isSuperAdmin();
     }
@@ -1415,7 +1424,7 @@ service cloud.firestore {
     match /account_status_history/{entryId} {
       allow get, list: if canManageUsers();
       allow create: if isValidId(entryId) && isValidStatusHistory(incoming()) &&
-        isAdmin() &&
+        canManageUsers() &&
         incoming().actorUid == request.auth.uid &&
         incoming().createdAt == request.time;
     }

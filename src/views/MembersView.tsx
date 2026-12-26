@@ -22,6 +22,16 @@ import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import { buildGoogleMapsUrl, buildMemberDirectUrl } from '../lib/qrLinks';
 import { getRoleDisplayName } from '../lib/rbac';
 import {
+  isQuotaExceededError,
+  isQuotaExceededRecently,
+  markFirestoreHealthy,
+  markQuotaExceeded,
+  readCache,
+  readCacheStale,
+  writeCache,
+} from '../lib/readCache';
+import { readSqliteCollection, syncSqliteCollection } from '../lib/sqliteDb';
+import {
   DEPARTMENTS,
   DISCIPLINES,
   type MemberPublic,
@@ -34,11 +44,18 @@ export function MembersView() {
     profile,
     roles,
     branding,
+    language,
     can,
+    isAdmin,
     isSuperAdmin,
     getIdToken,
+    openAuthModal,
     toast,
   } = useApp();
+
+  const isFr = language === 'fr';
+  const isRn = language === 'rn';
+  const pick = (en: string, fr: string, rn: string) => (isFr ? fr : isRn ? rn : en);
 
   const canReadAllUsers = can('users.read');
   const canApprove = can('users.approve');
@@ -63,14 +80,57 @@ export function MembersView() {
   const [appDisc, setAppDisc] = useState<string>('Slam');
   const [appMotivation, setAppMotivation] = useState('');
 
-  const loadData = async () => {
-    setLoading(true);
+  const [submittingApp, setSubmittingApp] = useState(false);
+
+  const loadData = async (force = false) => {
+    const membersCacheKey = canReadAllUsers ? 'members_all_v1' : 'members_public_v1';
+    const freshMembers = !force ? readCache<MemberPublic[]>(membersCacheKey, 5 * 60 * 1000) : null;
+    const staleMembers = freshMembers || readCacheStale<MemberPublic[]>(membersCacheKey);
+
+    if (staleMembers && staleMembers.length > 0) {
+      setMembers(staleMembers);
+      setLoading(false);
+    }
+
+    if (!staleMembers) {
+      const fromSqlite = await readSqliteCollection<MemberPublic>('members');
+      if (fromSqlite.length > 0) {
+        const visible = canReadAllUsers
+          ? fromSqlite
+          : fromSqlite.filter((m) => m.status === 'active');
+        if (visible.length > 0) {
+          setMembers(visible);
+          setLoading(false);
+        }
+      }
+      if (user) {
+        const sqReqs = await readSqliteCollection<MembershipRequest>('membership_requests');
+        if (sqReqs.length > 0) {
+          setRequests(
+            canApprove ? sqReqs : sqReqs.filter((r) => r.applicantUid === user.uid)
+          );
+        }
+      }
+    }
+
+    if (isQuotaExceededRecently()) {
+      setLoading(false);
+      return;
+    }
+
+    if (!staleMembers) setLoading(true);
     try {
-      const mQuery = canReadAllUsers
-        ? query(collection(db, 'members'), limit(120))
-        : query(collection(db, 'members'), where('status', '==', 'active'), limit(120));
-      const mSnap = await getDocs(mQuery);
-      setMembers(mSnap.docs.map((d) => ({ id: d.id, ...(d.data() as MemberPublic) })));
+      if (!freshMembers) {
+        const mQuery = canReadAllUsers
+          ? query(collection(db, 'members'), limit(120))
+          : query(collection(db, 'members'), where('status', '==', 'active'), limit(120));
+        const mSnap = await getDocs(mQuery);
+        markFirestoreHealthy();
+        const loadedMembers = mSnap.docs.map((d) => ({ id: d.id, ...(d.data() as MemberPublic) }));
+        setMembers(loadedMembers);
+        writeCache(membersCacheKey, loadedMembers);
+        void syncSqliteCollection('members', loadedMembers);
+      }
 
       if (user) {
         const rQuery = canApprove
@@ -81,17 +141,42 @@ export function MembersView() {
               limit(15)
             );
         const rSnap = await getDocs(rQuery);
-        setRequests(
-          rSnap.docs.map((d) => ({
-            id: d.id,
-            ...(d.data() as Omit<MembershipRequest, 'id'>),
-          }))
-        );
+        markFirestoreHealthy();
+        const loadedReqs = rSnap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<MembershipRequest, 'id'>),
+        }));
+        setRequests(loadedReqs);
+        void syncSqliteCollection('membership_requests', loadedReqs);
       } else {
         setRequests([]);
       }
     } catch (error) {
-      handleFirestoreError(error, OperationType.LIST, 'members');
+      if (isQuotaExceededError(error)) {
+        markQuotaExceeded();
+        if (isAdmin) {
+          toast(
+            pick(
+              'Daily database quota reached — showing cached members.',
+              'Quota quotidien atteint — affichage des membres en cache.',
+              'Quota yaheze — abanywanyi babitswe baraboneka.'
+            ),
+            'info'
+          );
+        }
+      } else {
+        console.warn('Members load warning:', error);
+        if (!staleMembers) {
+          toast(
+            pick(
+              'Unable to load members right now.',
+              'Impossible de charger les membres pour le moment.',
+              'Ntibishoboka kugaragaza abanywanyi ubu.'
+            ),
+            'error'
+          );
+        }
+      }
     } finally {
       setLoading(false);
     }
@@ -100,6 +185,22 @@ export function MembersView() {
   useEffect(() => {
     void loadData();
   }, [user, canReadAllUsers, canApprove]);
+
+  // React instantly when a member updates their cover photo, avatar, or profile details
+  useEffect(() => {
+    const onProfileUpdated = (ev: Event) => {
+      const detail = (ev as CustomEvent<MemberPublic>).detail;
+      if (!detail?.uid) return;
+      setMembers((prev) =>
+        prev.map((m) => (m.uid === detail.uid || m.id === detail.uid ? { ...m, ...detail } : m))
+      );
+      setSelectedMember((prev) =>
+        prev && (prev.uid === detail.uid || prev.id === detail.uid) ? { ...prev, ...detail } : prev
+      );
+    };
+    window.addEventListener('umurundi:profile-updated', onProfileUpdated);
+    return () => window.removeEventListener('umurundi:profile-updated', onProfileUpdated);
+  }, []);
 
   const openMemberCard = (member: MemberPublic) => {
     setSelectedMember(member);
@@ -126,19 +227,77 @@ export function MembersView() {
     if (found) openMemberCard(found);
   }, [members]);
 
+  const myPendingRequest = user
+    ? requests.find((r) => r.applicantUid === user.uid && r.status === 'pending')
+    : undefined;
+
   const handleSubmitApplication = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!user || appMotivation.trim().length < 10) {
-      toast('Please share at least a short motivation (10+ characters).', 'info');
+    if (!user) {
+      openAuthModal(
+        'register',
+        pick(
+          'Create an account to submit your official membership application.',
+          'Créez un compte pour soumettre votre demande d’adhésion officielle.',
+          'Iyandikishe kugira usabe kwinjira mu banywanyi b’umuhari.'
+        )
+      );
       return;
     }
+    if (myPendingRequest) {
+      toast(
+        pick(
+          'You already have a pending membership application under review.',
+          'Vous avez déjà une demande d’adhésion en cours d’examen.',
+          'Usanzwe ufise ubusabe burindiriye gusuzumwa.'
+        ),
+        'info'
+      );
+      setApplyOpen(false);
+      return;
+    }
+    const cleanName = (appName.trim() || profile?.displayName || user.displayName || 'Applicant').slice(0, 100);
+    const cleanMotivation = appMotivation.trim().slice(0, 1000);
+    if (cleanName.length < 2) {
+      toast(pick('Please enter your full name.', 'Veuillez saisir votre nom complet.', 'Andika amazina yawe.'), 'info');
+      return;
+    }
+    if (cleanMotivation.length < 10) {
+      toast(
+        pick(
+          'Please share at least a short motivation (10+ characters).',
+          'Veuillez écrire une courte motivation (10 caractères minimum).',
+          'Andika imvo n’imvano (indome 10 canke zirenga).'
+        ),
+        'info'
+      );
+      return;
+    }
+    if (isQuotaExceededRecently()) {
+      toast(
+        isAdmin
+          ? pick(
+              'Daily database quota reached — please retry after reset.',
+              'Quota quotidien atteint — veuillez réessayer après réinitialisation.',
+              'Quota yaheze — subira ugerageze hanyuma.'
+            )
+          : pick(
+              'Service temporarily busy — please try again shortly.',
+              'Service momentanément occupé — veuillez réessayer dans un instant.',
+              'Subira ugerageze mu mwanya muto.'
+            ),
+        'info'
+      );
+      return;
+    }
+    setSubmittingApp(true);
     try {
       await addDoc(collection(db, 'membershipRequests'), {
         applicantUid: user.uid,
-        fullName: appName.trim() || profile?.displayName || user.displayName || 'Applicant',
+        fullName: cleanName,
         department: appDept,
         discipline: appDisc,
-        motivation: appMotivation.trim().slice(0, 1000),
+        motivation: cleanMotivation,
         status: 'pending',
         reviewNote: '',
         createdAt: serverTimestamp(),
@@ -146,10 +305,46 @@ export function MembersView() {
       });
       setApplyOpen(false);
       setAppMotivation('');
-      toast('Membership application submitted for review', 'success');
-      await loadData();
+      setTab('requests');
+      toast(
+        pick(
+          'Membership application submitted for review',
+          'Demande d’adhésion envoyée pour examen',
+          'Ubusabe bwawe bwarungitswe gusuzumwa'
+        ),
+        'success'
+      );
+      await loadData(true);
     } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, 'membershipRequests');
+      if (isQuotaExceededError(error)) {
+        markQuotaExceeded();
+        toast(
+          isAdmin
+            ? pick(
+                'Daily database quota reached — please retry after reset.',
+                'Quota quotidien atteint — réessayez après réinitialisation.',
+                'Quota yaheze — subira ugerageze hanyuma.'
+              )
+            : pick(
+                'Could not submit right now — please try again shortly.',
+                'Envoi impossible pour le moment — réessayez dans un instant.',
+                'Subira ugerageze mu mwanya muto.'
+              ),
+          'info'
+        );
+      } else {
+        console.warn('Membership application error:', error);
+        toast(
+          pick(
+            'Could not submit your application right now.',
+            'Impossible d’envoyer la demande pour le moment.',
+            'Ntivyashobotse kurungika ubusabe ubu.'
+          ),
+          'error'
+        );
+      }
+    } finally {
+      setSubmittingApp(false);
     }
   };
 
@@ -176,17 +371,17 @@ export function MembersView() {
           assignedBy: user.uid,
           assignedAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
-        });
+        }).catch(() => {});
         await logAccountStatusHistory({
           targetUid: req.applicantUid,
           targetName: req.fullName,
           actorUid: user.uid,
           actorName,
           changeType: 'status_change',
-          previousValue: 'pending (visitor)',
+          previousValue: 'pending (user)',
           newValue: 'active (member)',
           reason: 'Membership application approved',
-        });
+        }).catch(() => {});
       }
       await logAdminAction(
         user.uid,
@@ -196,10 +391,10 @@ export function MembersView() {
         req.fullName,
         {
           targetUid: req.applicantUid,
-          previousRole: 'visitor',
-          newRole: status === 'approved' ? 'member' : 'visitor',
+          previousRole: 'user',
+          newRole: status === 'approved' ? 'member' : 'user',
         }
-      );
+      ).catch(() => {});
       await pushNotification({
         recipientUid: req.applicantUid,
         actorName,
@@ -210,11 +405,36 @@ export function MembersView() {
             ? `Welcome to ${branding.orgName}. Your account now has full member access.`
             : 'Your membership request was reviewed by administration.',
         targetView: 'profile',
-      });
-      toast(`Application ${status}`, 'success');
-      await loadData();
+      }).catch(() => {});
+      setRequests((prev) =>
+        prev.map((r) =>
+          r.id === req.id
+            ? {
+                ...r,
+                status,
+                reviewNote:
+                  status === 'approved' ? 'Approved by administration' : 'Reviewed and declined',
+              }
+            : r
+        )
+      );
+      toast(
+        status === 'approved'
+          ? pick('Application approved', 'Demande approuvée', 'Ubusabe bwemejwe')
+          : pick('Application rejected', 'Demande refusée', 'Ubusabe bwanzwe'),
+        'success'
+      );
+      await loadData(true);
     } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, `membershipRequests/${req.id}`);
+      if (isQuotaExceededError(error)) {
+        markQuotaExceeded();
+        toast(
+          pick('Daily quota reached — retry after reset.', 'Quota atteint — réessayez plus tard.', 'Quota yaheze.'),
+          'info'
+        );
+      } else {
+        handleFirestoreError(error, OperationType.UPDATE, `membershipRequests/${req.id}`);
+      }
     }
   };
 
@@ -285,24 +505,55 @@ export function MembersView() {
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
-          <h1 className="font-display text-2xl font-bold">Our Members</h1>
+          <h1 className="font-display text-2xl font-bold">
+            {pick('Our Members', 'Nos Membres', 'Abanywanyi bacu')}
+          </h1>
           <p className="text-sm text-neutral-500 dark:text-neutral-400">
-            Directory, commissions, digital QR membership cards, and membership applications.
+            {pick(
+              'Directory, commissions, digital QR membership cards, and membership applications.',
+              'Annuaire, commissions, cartes numériques QR et demandes d’adhésion.',
+              'Urutonde, ibisata, amakarata QR n’ubusabe bwo kwinjira.'
+            )}
           </p>
         </div>
-        {user && (
-          <button
-            type="button"
-            onClick={() => {
-              setAppName(profile?.displayName || user.displayName || '');
-              setApplyOpen(true);
-            }}
-            className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg text-sm font-medium bg-[#168447] hover:bg-[#176B42] text-white whitespace-nowrap shrink-0"
-          >
-            <UserPlus className="w-4 h-4" />
-            Membership Application
-          </button>
-        )}
+        <button
+          type="button"
+          onClick={() => {
+            if (!user) {
+              openAuthModal(
+                'register',
+                pick(
+                  'Create an account to submit your official membership application.',
+                  'Créez un compte pour déposer une demande d’adhésion officielle.',
+                  'Iyandikishe kugira usabe kwinjira mu banywanyi b’umuhari.'
+                )
+              );
+              return;
+            }
+            if (myPendingRequest) {
+              setTab('requests');
+              toast(
+                pick(
+                  'Your application is currently pending review.',
+                  'Votre demande est déjà en attente de validation.',
+                  'Ubusabe bwawe burindiriye gusuzumwa.'
+                ),
+                'info'
+              );
+              return;
+            }
+            setAppName(profile?.displayName || user.displayName || '');
+            setAppDept(profile?.department || 'Slam & Poetry');
+            setAppDisc(profile?.discipline || 'Slam');
+            setApplyOpen(true);
+          }}
+          className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg text-sm font-medium bg-[#168447] hover:bg-[#176B42] text-white whitespace-nowrap shrink-0 transition-colors"
+        >
+          <UserPlus className="w-4 h-4 shrink-0" />
+          {myPendingRequest
+            ? pick('Application Pending', 'Demande en attente', 'Ubusabe burindiriye')
+            : pick('Membership Application', 'Devenir membre', 'Saba kwinjira')}
+        </button>
       </div>
 
       {/* Tabs */}
@@ -659,10 +910,16 @@ export function MembersView() {
           </div>
           <div className="flex justify-end gap-2">
             <button type="button" onClick={() => setApplyOpen(false)} className="px-4 py-2 text-sm rounded-lg border border-neutral-300 dark:border-neutral-700">
-              Cancel
+              {pick('Cancel', 'Annuler', 'Hagarika')}
             </button>
-            <button type="submit" className="px-5 py-2 text-sm font-medium rounded-lg bg-[#168447] text-white">
-              Submit Application
+            <button
+              type="submit"
+              disabled={submittingApp}
+              className="px-5 py-2 text-sm font-medium rounded-lg bg-[#168447] hover:bg-[#176B42] text-white disabled:opacity-50"
+            >
+              {submittingApp
+                ? pick('Submitting...', 'Envoi...', 'Biriko birarungikwa...')
+                : pick('Submit Application', 'Envoyer la demande', 'Rungika ubusabe')}
             </button>
           </div>
         </form>

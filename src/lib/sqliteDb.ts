@@ -11,7 +11,7 @@ import type {
 const IDB_NAME = 'umurundi_sqlite_pwa_v1';
 const IDB_STORE = 'databases';
 const IDB_KEY = 'main_db_v1';
-const SCHEMA_VERSION = '1';
+const SCHEMA_VERSION = '2';
 
 export interface DashboardSqliteSnapshot {
   members: MemberPublic[];
@@ -224,6 +224,38 @@ function ensureSchema(db: Database): void {
       updated_at INTEGER
     );
 
+    CREATE TABLE IF NOT EXISTS gallery (
+      id TEXT PRIMARY KEY,
+      title TEXT,
+      category TEXT,
+      payload_json TEXT,
+      updated_at INTEGER
+    );
+
+    CREATE TABLE IF NOT EXISTS about_members (
+      id TEXT PRIMARY KEY,
+      name TEXT,
+      role TEXT,
+      department TEXT,
+      display_order INTEGER DEFAULT 0,
+      payload_json TEXT,
+      updated_at INTEGER
+    );
+
+    CREATE TABLE IF NOT EXISTS membership_requests (
+      id TEXT PRIMARY KEY,
+      applicant_uid TEXT,
+      status TEXT,
+      payload_json TEXT,
+      updated_at INTEGER
+    );
+
+    CREATE TABLE IF NOT EXISTS settings_kv (
+      key TEXT PRIMARY KEY,
+      value_json TEXT,
+      updated_at INTEGER
+    );
+
     CREATE TABLE IF NOT EXISTS sync_meta (
       key TEXT PRIMARY KEY,
       value TEXT,
@@ -235,6 +267,8 @@ function ensureSchema(db: Database): void {
     CREATE INDEX IF NOT EXISTS idx_events_status ON events(status);
     CREATE INDEX IF NOT EXISTS idx_events_type ON events(type);
     CREATE INDEX IF NOT EXISTS idx_members_department ON members(department);
+    CREATE INDEX IF NOT EXISTS idx_gallery_category ON gallery(category);
+    CREATE INDEX IF NOT EXISTS idx_requests_status ON membership_requests(status);
   `);
 
   db.run(
@@ -283,22 +317,79 @@ function safeParseJson<T>(raw: SqlValue): T | null {
   }
 }
 
+function resolveInitSqlJs(): typeof initSqlJs | null {
+  const candidate = initSqlJs as unknown;
+  if (typeof candidate === 'function') return candidate as typeof initSqlJs;
+  if (
+    candidate &&
+    typeof candidate === 'object' &&
+    typeof (candidate as { default?: unknown }).default === 'function'
+  ) {
+    return (candidate as { default: typeof initSqlJs }).default;
+  }
+  return null;
+}
+
+async function fetchWasmBinary(): Promise<ArrayBuffer | null> {
+  try {
+    const res = await fetch('/sql-wasm-browser.wasm', {
+      credentials: 'same-origin',
+      cache: 'force-cache',
+    });
+    if (!res.ok) return null;
+    const buf = await res.arrayBuffer();
+    if (buf.byteLength < 8) return null;
+    // Verify WASM magic header: 0x00 0x61 0x73 0x6d ("\0asm")
+    const head = new Uint8Array(buf, 0, 4);
+    if (head[0] !== 0x00 || head[1] !== 0x61 || head[2] !== 0x73 || head[3] !== 0x6d) {
+      return null;
+    }
+    return buf;
+  } catch {
+    return null;
+  }
+}
+
+export function isSqliteReady(): boolean {
+  return cachedDb !== null;
+}
+
 export async function initSqliteDb(): Promise<Database | null> {
   if (typeof window === 'undefined') return null;
   if (cachedDb) return cachedDb;
   if (!dbPromise) {
     dbPromise = (async () => {
       try {
-        const SQL = await initSqlJs({
-          locateFile: () => '/sql-wasm-browser.wasm',
-        });
+        const initFn = resolveInitSqlJs();
+        if (!initFn) {
+          throw new Error('sql.js initializer export not found');
+        }
+        const wasmBinary = await fetchWasmBinary();
+        const SQL = await initFn(
+          wasmBinary
+            ? { wasmBinary }
+            : { locateFile: () => '/sql-wasm-browser.wasm' }
+        );
         const existingBytes = await readBinaryFromIdb();
-        const db = existingBytes ? new SQL.Database(existingBytes) : new SQL.Database();
-        ensureSchema(db);
+        let db: Database;
+        if (existingBytes && existingBytes.byteLength >= 100) {
+          try {
+            db = new SQL.Database(existingBytes);
+            ensureSchema(db);
+          } catch {
+            // Recover gracefully if stored IndexedDB binary is corrupted
+            db = new SQL.Database();
+            ensureSchema(db);
+          }
+        } else {
+          db = new SQL.Database();
+          ensureSchema(db);
+        }
         cachedDb = db;
         return db;
       } catch (err) {
         console.warn('Local SQLite PWA engine unavailable, using fallback cache:', err);
+        dbPromise = null;
         return null;
       }
     })();
@@ -554,11 +645,155 @@ export async function clearSqliteLocalData(): Promise<void> {
     db.run('DELETE FROM posts');
     db.run('DELETE FROM announcements');
     db.run('DELETE FROM projects');
+    db.run('DELETE FROM gallery');
+    db.run('DELETE FROM about_members');
+    db.run('DELETE FROM membership_requests');
+    db.run('DELETE FROM settings_kv');
     db.run("DELETE FROM sync_meta WHERE key != 'schema_version'");
     db.run('COMMIT');
     await writeBinaryToIdb(db.export());
   } catch (err) {
     console.warn('SQLite clear failed:', err);
+  }
+}
+
+export type SqliteCollectionTable =
+  | 'members'
+  | 'events'
+  | 'posts'
+  | 'announcements'
+  | 'projects'
+  | 'gallery'
+  | 'about_members'
+  | 'membership_requests';
+
+export async function syncSqliteCollection<T extends { id?: string; uid?: string }>(
+  table: SqliteCollectionTable,
+  items: T[]
+): Promise<void> {
+  const db = await initSqliteDb();
+  if (!db) return;
+  const now = Date.now();
+  try {
+    db.run('BEGIN TRANSACTION');
+    db.run(`DELETE FROM ${table}`);
+    for (const item of items) {
+      const id = String(item.id || item.uid || '');
+      if (!id) continue;
+      const payload = safeSerialize(item);
+      if (table === 'gallery') {
+        const rec = item as unknown as { title?: string; category?: string };
+        db.run(
+          'INSERT OR REPLACE INTO gallery (id, title, category, payload_json, updated_at) VALUES (?, ?, ?, ?, ?)',
+          [id, rec.title || '', rec.category || '', payload, now]
+        );
+      } else if (table === 'about_members') {
+        const rec = item as unknown as {
+          name?: string;
+          role?: string;
+          department?: string;
+          displayOrder?: number;
+        };
+        db.run(
+          'INSERT OR REPLACE INTO about_members (id, name, role, department, display_order, payload_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+          [
+            id,
+            rec.name || '',
+            rec.role || '',
+            rec.department || '',
+            Number(rec.displayOrder || 0),
+            payload,
+            now,
+          ]
+        );
+      } else if (table === 'membership_requests') {
+        const rec = item as unknown as { applicantUid?: string; status?: string };
+        db.run(
+          'INSERT OR REPLACE INTO membership_requests (id, applicant_uid, status, payload_json, updated_at) VALUES (?, ?, ?, ?, ?)',
+          [id, rec.applicantUid || '', rec.status || 'pending', payload, now]
+        );
+      } else if (table === 'members') {
+        const rec = item as unknown as MemberPublic;
+        db.run(
+          'INSERT OR REPLACE INTO members (id, uid, display_name, role, status, department, discipline, is_artist, is_featured, followers_count, payload_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+          [
+            id,
+            rec.uid || id,
+            rec.displayName || '',
+            rec.role || 'visitor',
+            rec.status || 'active',
+            rec.department || '',
+            rec.discipline || '',
+            rec.isArtist ? 1 : 0,
+            rec.isFeatured ? 1 : 0,
+            Number(rec.followersCount || 0),
+            payload,
+            now,
+          ]
+        );
+      } else {
+        db.run(
+          `INSERT OR REPLACE INTO ${table} (id, payload_json, updated_at) VALUES (?, ?, ?)`,
+          [id, payload, now]
+        );
+      }
+    }
+    db.run('COMMIT');
+    await writeBinaryToIdb(db.export());
+  } catch (err) {
+    try {
+      db.run('ROLLBACK');
+    } catch {
+      // ignore rollback error
+    }
+    console.warn(`SQLite sync (${table}) warning:`, err);
+  }
+}
+
+export async function readSqliteCollection<T>(table: SqliteCollectionTable): Promise<T[]> {
+  const db = await initSqliteDb();
+  if (!db) return [];
+  try {
+    const orderClause = table === 'about_members' ? ' ORDER BY display_order ASC' : '';
+    const res = db.exec(`SELECT payload_json FROM ${table}${orderClause}`);
+    const rows = res[0]?.values || [];
+    const out: T[] = [];
+    for (const row of rows) {
+      const raw = row[0];
+      if (typeof raw === 'string') {
+        out.push(JSON.parse(raw) as T);
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+export async function writeSqliteSetting(key: string, value: unknown): Promise<void> {
+  const db = await initSqliteDb();
+  if (!db) return;
+  try {
+    db.run(
+      'INSERT OR REPLACE INTO settings_kv (key, value_json, updated_at) VALUES (?, ?, ?)',
+      [key, safeSerialize(value), Date.now()]
+    );
+    await writeBinaryToIdb(db.export());
+  } catch (err) {
+    console.warn('SQLite setting write warning:', err);
+  }
+}
+
+export async function readSqliteSetting<T>(key: string): Promise<T | null> {
+  const db = await initSqliteDb();
+  if (!db) return null;
+  try {
+    const res = db.exec('SELECT value_json FROM settings_kv WHERE key = ?', [key]);
+    const raw = res[0]?.values?.[0]?.[0];
+    if (typeof raw !== 'string') return null;
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
   }
 }
 

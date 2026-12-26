@@ -33,12 +33,14 @@ import {
   getCachedLikedIds,
   isQuotaExceededError,
   isQuotaExceededRecently,
+  markFirestoreHealthy,
   markQuotaExceeded,
   readCache,
   readCacheStale,
   setCachedLikedIds,
   writeCache,
 } from '../lib/readCache';
+import { readSqliteCollection, syncSqliteCollection } from '../lib/sqliteDb';
 import type { AboutSettings, AboutShowcaseItem, GalleryItem, PostItem } from '../lib/types';
 
 export function GalleryView() {
@@ -75,6 +77,11 @@ export function GalleryView() {
         setLoading(false);
         return;
       }
+      const fromSqlite = await readSqliteCollection<GalleryItem>('gallery');
+      if (fromSqlite.length > 0) {
+        setItems(fromSqlite);
+        setLoading(false);
+      }
     }
     if (isQuotaExceededRecently()) {
       setLoading(false);
@@ -86,8 +93,10 @@ export function GalleryView() {
         query(collection(db, 'gallery'), orderBy('createdAt', 'desc'), limit(36))
       );
       const list = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<GalleryItem, 'id'>) }));
+      markFirestoreHealthy();
       setItems(list);
       writeCache('gallery_v1', list);
+      void syncSqliteCollection('gallery', list);
     } catch (error) {
       if (isQuotaExceededError(error)) markQuotaExceeded();
       else console.warn('Gallery load warning:', error);
@@ -105,8 +114,10 @@ export function GalleryView() {
     } else if (!isQuotaExceededRecently()) {
       void getDoc(doc(db, 'settings', 'about'))
         .then((snap) => {
+          markFirestoreHealthy();
           if (snap.exists()) {
             const data = snap.data() as Partial<AboutSettings>;
+            writeCache('about_settings_v1', data);
             if (Array.isArray(data.showcaseItems) && data.showcaseItems.length > 0) {
               setShowcaseItems(data.showcaseItems);
             }
@@ -115,10 +126,18 @@ export function GalleryView() {
         .catch(() => {});
     }
 
-    if (isQuotaExceededRecently()) return;
+    const onAboutUpdated = (ev: Event) => {
+      const detail = (ev as CustomEvent<Partial<AboutSettings>>).detail;
+      if (Array.isArray(detail?.showcaseItems) && detail.showcaseItems.length > 0) {
+        setShowcaseItems(detail.showcaseItems);
+      }
+    };
+    window.addEventListener('umurundi:about-updated', onAboutUpdated);
+
     const unsub = onSnapshot(
       query(collection(db, 'posts'), where('visibility', '==', 'public'), orderBy('createdAt', 'desc'), limit(12)),
       (snap) => {
+        markFirestoreHealthy();
         const list = snap.docs
           .map((d) => ({ id: d.id, ...(d.data() as Omit<PostItem, 'id'>) }))
           .filter((p) => Boolean(p.imageUrl) || (p.mediaUrls && p.mediaUrls.length > 0));
@@ -128,7 +147,10 @@ export function GalleryView() {
         if (isQuotaExceededError(err)) markQuotaExceeded();
       }
     );
-    return unsub;
+    return () => {
+      window.removeEventListener('umurundi:about-updated', onAboutUpdated);
+      unsub();
+    };
   }, []);
 
   useEffect(() => {
@@ -139,7 +161,6 @@ export function GalleryView() {
       return;
     }
     setLikedIds(getCachedLikedIds(user.uid));
-    if (isQuotaExceededRecently()) return;
     const unsubBm = onSnapshot(
       query(collection(db, 'bookmarks'), where('userUid', '==', user.uid), limit(100)),
       (snap) => setBookmarkedIds(new Set(snap.docs.map((d) => String(d.data().postId || '')))),
@@ -149,39 +170,6 @@ export function GalleryView() {
     );
     return unsubBm;
   }, [user]);
-
-  useEffect(() => {
-    if (!user || feedPosts.length === 0 || isQuotaExceededRecently()) return;
-    const unseen = feedPosts.filter((p) => !checkedLikesRef.current.has(p.id));
-    if (unseen.length === 0) return;
-    let active = true;
-    void (async () => {
-      const found: string[] = [];
-      for (const p of unseen) {
-        checkedLikesRef.current.add(p.id);
-        try {
-          const snap = await getDoc(doc(db, 'posts', p.id, 'likes', user.uid));
-          if (snap.exists()) found.push(p.id);
-        } catch (err) {
-          if (isQuotaExceededError(err)) {
-            markQuotaExceeded();
-            break;
-          }
-        }
-      }
-      if (active && found.length > 0) {
-        setLikedIds((prev) => {
-          const next = new Set(prev);
-          for (const id of found) next.add(id);
-          setCachedLikedIds(user.uid, next);
-          return next;
-        });
-      }
-    })();
-    return () => {
-      active = false;
-    };
-  }, [user, feedPosts]);
 
   const handleToggleLike = (postId: string, nextLiked: boolean) => {
     setLikedIds((prev) => {

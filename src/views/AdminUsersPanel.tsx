@@ -1,5 +1,15 @@
 import { useEffect, useMemo, useState } from 'react';
-import { collection, doc, getDoc, getDocs, limit, query } from 'firebase/firestore';
+import {
+  collection,
+  doc,
+  getDoc,
+  limit,
+  onSnapshot,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+} from 'firebase/firestore';
 import {
   Ban,
   CheckCircle2,
@@ -14,12 +24,22 @@ import { MediaImage } from '../components/MediaImage';
 import { Modal } from '../components/Modal';
 import { useApp } from '../context/AppContext';
 import { BRAND_ASSETS } from '../lib/assets';
+import { logAccountStatusHistory, logAdminAction } from '../lib/audit';
+import { CACHE_SYNCED_EVENT } from '../lib/cacheReset';
 import { db } from '../lib/firebase';
 import {
   getRoleDisplayName,
   PERMISSION_CATALOG,
   resolveEffectivePermissions,
 } from '../lib/rbac';
+import {
+  isQuotaExceededError,
+  markFirestoreHealthy,
+  markQuotaExceeded,
+  readCacheStale,
+  writeCache,
+} from '../lib/readCache';
+import { readSqliteCollection, syncSqliteCollection } from '../lib/sqliteDb';
 import type { MemberPrivate, MemberPublic, MemberStatus } from '../lib/types';
 
 const PAGE_SIZE = 10;
@@ -44,17 +64,68 @@ function memberRoleSlugs(m: MemberPublic): string[] {
   return [m.role || 'visitor'];
 }
 
+function toMillis(ts?: { toMillis?: () => number; toDate?: () => Date } | string): number {
+  if (!ts) return 0;
+  if (typeof ts === 'string') {
+    const parsed = Date.parse(ts);
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+  if (typeof ts.toMillis === 'function') return ts.toMillis();
+  if (typeof ts.toDate === 'function') return ts.toDate().getTime();
+  return 0;
+}
+
+function isRecentlyActive(ts?: { toMillis?: () => number; toDate?: () => Date } | string): boolean {
+  const ms = toMillis(ts);
+  return ms > 0 && Date.now() - ms < 24 * 60 * 60 * 1000;
+}
+
+function isVisitorAccount(m: MemberPublic): boolean {
+  const slugs = memberRoleSlugs(m);
+  return slugs.every((s) => s === 'visitor' || s === 'user');
+}
+
+function loadFallbackUsers(selfProfile: MemberPublic | null): MemberPublic[] {
+  const byId = new Map<string, MemberPublic>();
+  const addList = (list?: MemberPublic[] | null) => {
+    if (!Array.isArray(list)) return;
+    for (const m of list) {
+      const key = m?.uid || m?.id;
+      if (key && !byId.has(key)) byId.set(key, m);
+    }
+  };
+  addList(readCacheStale<MemberPublic[]>('admin_users_v1'));
+  addList(readCacheStale<MemberPublic[]>('members_all_v1'));
+  addList(readCacheStale<MemberPublic[]>('members_public_v1'));
+  addList(readCacheStale<{ members?: MemberPublic[] }>('dashboard_admin')?.members);
+  addList(readCacheStale<{ members?: MemberPublic[] }>('dashboard_user')?.members);
+  addList(readCacheStale<{ members?: MemberPublic[] }>('dashboard_public')?.members);
+  if (selfProfile?.uid && !byId.has(selfProfile.uid)) {
+    byId.set(selfProfile.uid, selfProfile);
+  }
+  const merged = Array.from(byId.values());
+  merged.sort((a, b) => {
+    const diff = toMillis(b.lastLoginAt) - toMillis(a.lastLoginAt);
+    return diff !== 0 ? diff : (a.displayName || '').localeCompare(b.displayName || '');
+  });
+  return merged;
+}
+
 export function AdminUsersPanel({ onChanged }: { onChanged?: () => void }) {
-  const { roles, can, isSuperAdmin, branding, getIdToken, toast } = useApp();
+  const { user, profile, roles, can, isSuperAdmin, branding, language, toast } = useApp();
+  const isFr = language === 'fr';
   const canManageRoles = can('users.manage_roles');
   const canManageStatus = can('users.manage_status');
+  const actorName = profile?.displayName || user?.displayName || 'Administrator';
 
-  const [users, setUsers] = useState<MemberPublic[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [users, setUsers] = useState<MemberPublic[]>(() => loadFallbackUsers(profile));
+  const [loading, setLoading] = useState(() => loadFallbackUsers(profile).length === 0);
+  const [viewMode, setViewMode] = useState<'all' | 'visitors' | 'staff'>('all');
   const [search, setSearch] = useState('');
   const [roleFilter, setRoleFilter] = useState('all');
   const [statusFilter, setStatusFilter] = useState('all');
   const [page, setPage] = useState(1);
+  const [quickRoleBusyUid, setQuickRoleBusyUid] = useState<string | null>(null);
 
   // User Details Modal
   const [detailUser, setDetailUser] = useState<MemberPublic | null>(null);
@@ -75,32 +146,96 @@ export function AdminUsersPanel({ onChanged }: { onChanged?: () => void }) {
   const [statusReason, setStatusReason] = useState('');
   const [savingStatus, setSavingStatus] = useState(false);
 
-  const loadUsers = async () => {
-    setLoading(true);
-    try {
-      const snap = await getDocs(query(collection(db, 'members'), limit(200)));
-      const list = snap.docs.map((d) => ({ id: d.id, ...(d.data() as MemberPublic) }));
-      list.sort((a, b) => a.displayName.localeCompare(b.displayName));
-      setUsers(list);
-    } catch {
-      toast('Unable to load user directory', 'error');
-    } finally {
-      setLoading(false);
-    }
-  };
-
+  // Live subscription so newly connected visitors and role changes appear directly
   useEffect(() => {
-    void loadUsers();
-  }, []);
+    const fallback = loadFallbackUsers(profile);
+    if (fallback.length > 0) {
+      setUsers((prev) => (prev.length === 0 ? fallback : prev));
+      setLoading(false);
+    } else {
+      void readSqliteCollection<MemberPublic>('members').then((sqList) => {
+        if (sqList.length > 0) {
+          setUsers((prev) => (prev.length === 0 ? sqList : prev));
+          setLoading(false);
+        }
+      });
+    }
+
+    const q = query(collection(db, 'members'), limit(120));
+    const unsub = onSnapshot(
+      q,
+      (snap) => {
+        markFirestoreHealthy();
+        const list = snap.docs.map((d) => ({ id: d.id, ...(d.data() as MemberPublic) }));
+        list.sort((a, b) => {
+          const diff = toMillis(b.lastLoginAt) - toMillis(a.lastLoginAt);
+          return diff !== 0 ? diff : a.displayName.localeCompare(b.displayName);
+        });
+        setUsers(list);
+        writeCache('admin_users_v1', list);
+        void syncSqliteCollection('members', list);
+        setLoading(false);
+      },
+      (err) => {
+        if (isQuotaExceededError(err)) markQuotaExceeded();
+        const fb = loadFallbackUsers(profile);
+        if (fb.length > 0) setUsers(fb);
+        setLoading(false);
+      }
+    );
+
+    const onProfileUpdated = (ev: Event) => {
+      const detail = (ev as CustomEvent<MemberPublic>).detail;
+      if (!detail?.uid) return;
+      setUsers((prev) => {
+        const exists = prev.some((u) => u.uid === detail.uid);
+        return exists
+          ? prev.map((u) => (u.uid === detail.uid ? { ...u, ...detail } : u))
+          : [detail, ...prev];
+      });
+    };
+    const onCacheSynced = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ payload?: { members?: MemberPublic[] } }>).detail;
+      const freshMembers = detail?.payload?.members;
+      if (Array.isArray(freshMembers) && freshMembers.length > 0) {
+        setUsers(freshMembers);
+        writeCache('admin_users_v1', freshMembers);
+        setLoading(false);
+      }
+    };
+    window.addEventListener('umurundi:profile-updated', onProfileUpdated);
+    window.addEventListener(CACHE_SYNCED_EVENT, onCacheSynced);
+    return () => {
+      unsub();
+      window.removeEventListener('umurundi:profile-updated', onProfileUpdated);
+      window.removeEventListener(CACHE_SYNCED_EVENT, onCacheSynced);
+    };
+  }, [profile?.uid]);
 
   useEffect(() => {
     setPage(1);
-  }, [search, roleFilter, statusFilter]);
+  }, [search, roleFilter, statusFilter, viewMode]);
+
+  const counts = useMemo(() => {
+    let visitors = 0;
+    let recent = 0;
+    let staff = 0;
+    for (const u of users) {
+      if (isVisitorAccount(u)) visitors += 1;
+      else staff += 1;
+      if (isRecentlyActive(u.lastLoginAt)) recent += 1;
+    }
+    return { all: users.length, visitors, recent, staff };
+  }, [users]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return users.filter((u) => {
       const uRoles = memberRoleSlugs(u);
+      const matchesMode =
+        viewMode === 'all' ||
+        (viewMode === 'visitors' && (isVisitorAccount(u) || isRecentlyActive(u.lastLoginAt))) ||
+        (viewMode === 'staff' && !isVisitorAccount(u));
       const matchesSearch =
         !q ||
         u.displayName.toLowerCase().includes(q) ||
@@ -109,9 +244,9 @@ export function AdminUsersPanel({ onChanged }: { onChanged?: () => void }) {
         u.discipline.toLowerCase().includes(q);
       const matchesRole = roleFilter === 'all' || uRoles.includes(roleFilter);
       const matchesStatus = statusFilter === 'all' || u.status === statusFilter;
-      return matchesSearch && matchesRole && matchesStatus;
+      return matchesMode && matchesSearch && matchesRole && matchesStatus;
     });
-  }, [users, search, roleFilter, statusFilter]);
+  }, [users, search, roleFilter, statusFilter, viewMode]);
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
   const paginated = filtered.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
@@ -167,84 +302,154 @@ export function AdminUsersPanel({ onChanged }: { onChanged?: () => void }) {
     };
   }, [roleTarget, draftRoleSlugs, roles]);
 
+  const applyRoleUpdate = async (
+    target: MemberPublic,
+    nextSlugs: string[],
+    reason: string
+  ) => {
+    if (!user || nextSlugs.length === 0) return false;
+    const primaryRole = nextSlugs[0];
+    if (primaryRole === 'super_admin' && !isSuperAdmin) {
+      toast(isFr ? 'Réservé au Super Admin.' : 'Only Super Admin can assign super_admin.', 'error');
+      return false;
+    }
+    const prevSlugs = memberRoleSlugs(target);
+    try {
+      // Optimistic local update for instant feedback
+      setUsers((prev) =>
+        prev.map((u) =>
+          u.uid === target.uid ? { ...u, role: primaryRole, roleSlugs: nextSlugs } : u
+        )
+      );
+      await updateDoc(doc(db, 'members', target.uid), {
+        role: primaryRole,
+        roleSlugs: nextSlugs,
+        updatedAt: serverTimestamp(),
+      });
+      await setDoc(doc(db, 'user_roles', target.uid), {
+        uid: target.uid,
+        roleSlugs: nextSlugs,
+        assignedBy: user.uid,
+        assignedAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
+      await logAdminAction(
+        user.uid,
+        actorName,
+        `Updated roles for ${target.displayName}`,
+        'role',
+        target.displayName,
+        {
+          targetUid: target.uid,
+          previousRole: prevSlugs.join(', '),
+          newRole: nextSlugs.join(', '),
+          reason,
+        }
+      ).catch(() => {});
+      await logAccountStatusHistory({
+        targetUid: target.uid,
+        targetName: target.displayName,
+        actorUid: user.uid,
+        actorName,
+        changeType: 'role_change',
+        previousValue: prevSlugs.join(', '),
+        newValue: nextSlugs.join(', '),
+        reason: reason || 'Updated in Admin Panel',
+      }).catch(() => {});
+      markFirestoreHealthy();
+      toast(
+        isFr
+          ? `Rôle mis à jour pour ${target.displayName}`
+          : `Roles updated for ${target.displayName}`,
+        'success'
+      );
+      onChanged?.();
+      return true;
+    } catch (err) {
+      // Revert optimistic update on failure
+      setUsers((prev) =>
+        prev.map((u) =>
+          u.uid === target.uid ? { ...u, role: target.role, roleSlugs: prevSlugs } : u
+        )
+      );
+      if (isQuotaExceededError(err)) markQuotaExceeded();
+      toast(
+        isFr
+          ? 'Impossible de modifier ce rôle (vérifiez vos permissions).'
+          : 'Could not update role (check permissions).',
+        'error'
+      );
+      return false;
+    }
+  };
+
+  const handleQuickRoleSelect = async (m: MemberPublic, nextSlug: string) => {
+    if (!canManageRoles || !nextSlug) return;
+    setQuickRoleBusyUid(m.uid);
+    await applyRoleUpdate(m, [nextSlug], isFr ? 'Changement rapide depuis le tableau' : 'Quick change from table');
+    setQuickRoleBusyUid(null);
+  };
+
   const submitRoleChange = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!roleTarget || draftRoleSlugs.length === 0) {
-      toast('Select at least one role.', 'info');
+      toast(isFr ? 'Sélectionnez au moins un rôle.' : 'Select at least one role.', 'info');
       return;
     }
     setSavingRole(true);
-    try {
-      const token = await getIdToken();
-      if (!token) {
-        toast('Session expired. Please sign in again.', 'error');
-        return;
-      }
-      const res = await fetch(`/api/v1/admin/users/${encodeURIComponent(roleTarget.uid)}/roles`, {
-        method: 'PUT',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({
-          roleSlugs: draftRoleSlugs,
-          reason: roleReason.trim(),
-        }),
-      });
-      const data = (await res.json().catch(() => ({}))) as { error?: string };
-      if (!res.ok) {
-        toast(data.error || `Role update failed (HTTP ${res.status})`, 'error');
-        return;
-      }
-      toast(`Roles updated for ${roleTarget.displayName}`, 'success');
-      setRoleTarget(null);
-      await loadUsers();
-      onChanged?.();
-    } catch (err) {
-      toast(err instanceof Error ? err.message : 'Network error updating roles', 'error');
-    } finally {
-      setSavingRole(false);
-    }
+    const ok = await applyRoleUpdate(roleTarget, draftRoleSlugs, roleReason.trim());
+    setSavingRole(false);
+    if (ok) setRoleTarget(null);
   };
 
   const submitStatusChange = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!statusTarget) return;
+    if (!statusTarget || !user) return;
     setSavingStatus(true);
     try {
-      const token = await getIdToken();
-      if (!token) {
-        toast('Session expired. Please sign in again.', 'error');
-        return;
-      }
-      const res = await fetch(
-        `/api/v1/admin/users/${encodeURIComponent(statusTarget.member.uid)}/status`,
-        {
-          method: 'PATCH',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({
-            status: statusTarget.nextStatus,
-            reason: statusReason.trim(),
-          }),
-        }
+      const target = statusTarget.member;
+      const prevStatus = target.status;
+      const nextStatus = statusTarget.nextStatus;
+      setUsers((prev) =>
+        prev.map((u) => (u.uid === target.uid ? { ...u, status: nextStatus } : u))
       );
-      const data = (await res.json().catch(() => ({}))) as { error?: string };
-      if (!res.ok) {
-        toast(data.error || `Status update failed (HTTP ${res.status})`, 'error');
-        return;
-      }
+      await updateDoc(doc(db, 'members', target.uid), {
+        status: nextStatus,
+        updatedAt: serverTimestamp(),
+      });
+      await logAccountStatusHistory({
+        targetUid: target.uid,
+        targetName: target.displayName,
+        actorUid: user.uid,
+        actorName,
+        changeType: 'status_change',
+        previousValue: prevStatus,
+        newValue: nextStatus,
+        reason: statusReason.trim() || 'Updated in Admin Panel',
+      }).catch(() => {});
+      await logAdminAction(
+        user.uid,
+        actorName,
+        `Changed account status to ${nextStatus}`,
+        'status',
+        target.displayName,
+        {
+          targetUid: target.uid,
+          reason: statusReason.trim(),
+        }
+      ).catch(() => {});
+      markFirestoreHealthy();
       toast(
-        `${statusTarget.member.displayName} marked ${statusTarget.nextStatus}`,
+        isFr
+          ? `${target.displayName} marqué comme ${nextStatus}`
+          : `${target.displayName} marked ${nextStatus}`,
         'success'
       );
       setStatusTarget(null);
-      await loadUsers();
       onChanged?.();
     } catch (err) {
-      toast(err instanceof Error ? err.message : 'Network error updating status', 'error');
+      if (isQuotaExceededError(err)) markQuotaExceeded();
+      toast(isFr ? 'Échec de mise à jour du statut.' : 'Status update failed.', 'error');
     } finally {
       setSavingStatus(false);
     }
@@ -262,6 +467,46 @@ export function AdminUsersPanel({ onChanged }: { onChanged?: () => void }) {
 
   return (
     <div className="space-y-4">
+      {/* Connected Visitors / Audience Switcher */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-neutral-100 dark:bg-[#17191C] border border-neutral-200 dark:border-[#24272B]">
+          {([
+            { id: 'all', label: isFr ? `Tous (${counts.all})` : `All (${counts.all})` },
+            {
+              id: 'visitors',
+              label: isFr
+                ? `Visiteurs connectés (${counts.visitors})`
+                : `Connected Visitors (${counts.visitors})`,
+            },
+            {
+              id: 'staff',
+              label: isFr ? `Membres & Équipe (${counts.staff})` : `Members & Staff (${counts.staff})`,
+            },
+          ] as const).map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => setViewMode(item.id)}
+              className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
+                viewMode === item.id
+                  ? 'bg-white dark:bg-[#24272B] text-neutral-900 dark:text-white shadow-sm'
+                  : 'text-neutral-500 hover:text-neutral-900 dark:hover:text-white'
+              }`}
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
+        <span className="text-xs text-neutral-500 inline-flex items-center gap-1.5">
+          <span className="w-2 h-2 rounded-full bg-[#168447]" />
+          <span className="tabular-nums">
+            {isFr
+              ? `${counts.recent} actif(s) ces dernières 24h`
+              : `${counts.recent} active in last 24h`}
+          </span>
+        </span>
+      </div>
+
       {/* Filters */}
       <div className="flex flex-col sm:flex-row gap-3">
         <div className="relative flex-1">
@@ -270,7 +515,11 @@ export function AdminUsersPanel({ onChanged }: { onChanged?: () => void }) {
             type="text"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="Search users by name, code, department, or discipline..."
+            placeholder={
+              isFr
+                ? 'Rechercher visiteur ou membre par nom, code, département...'
+                : 'Search users by name, code, department, or discipline...'
+            }
             className="w-full pl-9 pr-3 py-2.5 rounded-lg border border-neutral-200 dark:border-[#262729] bg-white dark:bg-[#121314] text-sm"
           />
         </div>
@@ -279,7 +528,7 @@ export function AdminUsersPanel({ onChanged }: { onChanged?: () => void }) {
           onChange={(e) => setRoleFilter(e.target.value)}
           className="px-3 py-2.5 rounded-lg border border-neutral-200 dark:border-[#262729] bg-white dark:bg-[#121314] text-sm"
         >
-          <option value="all">All Roles</option>
+          <option value="all">{isFr ? 'Tous les rôles' : 'All Roles'}</option>
           {roles.map((r) => (
             <option key={r.slug} value={r.slug}>{r.name}</option>
           ))}
@@ -289,7 +538,7 @@ export function AdminUsersPanel({ onChanged }: { onChanged?: () => void }) {
           onChange={(e) => setStatusFilter(e.target.value)}
           className="px-3 py-2.5 rounded-lg border border-neutral-200 dark:border-[#262729] bg-white dark:bg-[#121314] text-sm"
         >
-          <option value="all">All Statuses</option>
+          <option value="all">{isFr ? 'Tous les statuts' : 'All Statuses'}</option>
           <option value="active">Active</option>
           <option value="pending">Pending</option>
           <option value="suspended">Suspended</option>
@@ -301,34 +550,49 @@ export function AdminUsersPanel({ onChanged }: { onChanged?: () => void }) {
       {/* Table */}
       <div className="bg-white dark:bg-[#121314] border border-neutral-200 dark:border-[#222427] rounded-xl overflow-hidden">
         {loading ? (
-          <div className="p-8 text-center text-sm text-neutral-500">Loading users...</div>
+          <div className="p-8 text-center text-sm text-neutral-500">
+            {isFr ? 'Chargement des comptes...' : 'Loading users...'}
+          </div>
         ) : paginated.length === 0 ? (
-          <div className="p-8 text-center text-sm text-neutral-500">No users match your filters.</div>
+          <div className="p-8 text-center text-sm text-neutral-500">
+            {isFr ? 'Aucun compte ne correspond aux filtres.' : 'No users match your filters.'}
+          </div>
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse text-sm">
               <thead>
                 <tr className="border-b border-neutral-200 dark:border-[#222427] text-xs font-medium text-neutral-500">
-                  <th className="py-3 px-4">User</th>
-                  <th className="py-3 px-4">Roles</th>
-                  <th className="py-3 px-4">Status</th>
-                  <th className="py-3 px-4">Joined</th>
-                  <th className="py-3 px-4 text-right">Actions</th>
+                  <th className="py-3 px-4">{isFr ? 'Utilisateur / Visiteur' : 'User / Visitor'}</th>
+                  <th className="py-3 px-4">{isFr ? 'Rôle (modification directe)' : 'Role (quick change)'}</th>
+                  <th className="py-3 px-4">{isFr ? 'Statut' : 'Status'}</th>
+                  <th className="py-3 px-4">{isFr ? 'Dernière connexion' : 'Last Login'}</th>
+                  <th className="py-3 px-4 text-right">{isFr ? 'Actions' : 'Actions'}</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-neutral-200 dark:divide-[#222427]">
                 {paginated.map((m) => {
                   const uRoles = memberRoleSlugs(m);
+                  const primaryRole = uRoles[0] || 'visitor';
                   const isSuspended = m.status === 'suspended';
+                  const activeRecent = isRecentlyActive(m.lastLoginAt);
+                  const lockedRow = primaryRole === 'super_admin' && !isSuperAdmin;
                   return (
                     <tr key={m.uid} className="hover:bg-neutral-50 dark:hover:bg-[#17191C]">
                       <td className="py-3 px-4">
                         <div className="flex items-center gap-3 min-w-[200px]">
-                          <MediaImage
-                            src={m.photoUrl || branding.logoUrl || BRAND_ASSETS.logo}
-                            alt={m.displayName}
-                            className="w-9 h-9 rounded-full object-cover shrink-0 border border-neutral-200 dark:border-neutral-800"
-                          />
+                          <div className="relative shrink-0">
+                            <MediaImage
+                              src={m.photoUrl || branding.logoUrl || BRAND_ASSETS.logo}
+                              alt={m.displayName}
+                              className="w-9 h-9 rounded-full object-cover border border-neutral-200 dark:border-neutral-800"
+                            />
+                            {activeRecent && (
+                              <span
+                                title={isFr ? 'Connecté récemment (24h)' : 'Recently active (24h)'}
+                                className="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-[#168447] ring-2 ring-white dark:ring-[#121314]"
+                              />
+                            )}
+                          </div>
                           <div className="min-w-0">
                             <p className="font-medium text-neutral-900 dark:text-white truncate">
                               {m.displayName}
@@ -340,9 +604,33 @@ export function AdminUsersPanel({ onChanged }: { onChanged?: () => void }) {
                         </div>
                       </td>
                       <td className="py-3 px-4">
-                        <p className="text-xs text-neutral-700 dark:text-neutral-300 max-w-[220px] truncate">
-                          {uRoles.map((r) => getRoleDisplayName(r, roles)).join(', ')}
-                        </p>
+                        {canManageRoles && !lockedRow ? (
+                          <div className="flex items-center gap-1.5">
+                            <select
+                              value={primaryRole}
+                              disabled={quickRoleBusyUid === m.uid}
+                              onChange={(e) => void handleQuickRoleSelect(m, e.target.value)}
+                              className="rounded-md border border-neutral-200 dark:border-neutral-700 bg-neutral-50 dark:bg-[#191B1E] px-2 py-1 text-xs font-medium text-neutral-900 dark:text-white max-w-[180px] disabled:opacity-50"
+                            >
+                              {roles
+                                .filter((r) => r.isActive && (r.slug !== 'super_admin' || isSuperAdmin))
+                                .map((r) => (
+                                  <option key={r.slug} value={r.slug}>
+                                    {r.name}
+                                  </option>
+                                ))}
+                            </select>
+                            {uRoles.length > 1 && (
+                              <span className="text-[10px] font-mono text-neutral-500">
+                                +{uRoles.length - 1}
+                              </span>
+                            )}
+                          </div>
+                        ) : (
+                          <p className="text-xs text-neutral-700 dark:text-neutral-300 max-w-[200px] truncate">
+                            {uRoles.map((r) => getRoleDisplayName(r, roles)).join(', ')}
+                          </p>
+                        )}
                       </td>
                       <td className="py-3 px-4">
                         <span className={`text-xs font-medium capitalize ${statusTextClass(m.status)}`}>
@@ -350,14 +638,14 @@ export function AdminUsersPanel({ onChanged }: { onChanged?: () => void }) {
                         </span>
                       </td>
                       <td className="py-3 px-4 font-mono text-xs text-neutral-500 tabular-nums whitespace-nowrap">
-                        {m.joinedDate || '—'}
+                        {m.lastLoginAt ? formatTs(m.lastLoginAt) : m.joinedDate || '—'}
                       </td>
                       <td className="py-3 px-4">
                         <div className="flex items-center justify-end gap-1.5">
                           <button
                             type="button"
                             onClick={() => void openDetails(m)}
-                            title="View Details"
+                            title={isFr ? 'Voir les détails' : 'View Details'}
                             className="p-2 rounded-lg text-neutral-500 hover:text-neutral-900 dark:hover:text-white hover:bg-neutral-100 dark:hover:bg-neutral-800"
                           >
                             <Eye className="w-4 h-4" />
@@ -366,7 +654,7 @@ export function AdminUsersPanel({ onChanged }: { onChanged?: () => void }) {
                             <button
                               type="button"
                               onClick={() => openRoleDialog(m)}
-                              title="Change Roles"
+                              title={isFr ? 'Multi-rôles' : 'Change Roles'}
                               className="p-2 rounded-lg text-[#168447] hover:bg-[#168447]/10"
                             >
                               <UserCog className="w-4 h-4" />

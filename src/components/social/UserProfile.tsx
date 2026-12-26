@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   collection,
   deleteDoc,
@@ -15,6 +15,7 @@ import {
 } from 'firebase/firestore';
 import {
   Award,
+  Camera,
   Check,
   CheckSquare,
   Copy,
@@ -39,10 +40,12 @@ import { useApp } from '../../context/AppContext';
 import { BRAND_ASSETS } from '../../lib/assets';
 import { pushNotification } from '../../lib/audit';
 import { db } from '../../lib/firebase';
+import { compressImageFile } from '../../lib/mediaUpload';
 import { buildPostDirectUrl } from '../../lib/qrLinks';
 import {
   isQuotaExceededError,
   isQuotaExceededRecently,
+  markFirestoreHealthy,
   markQuotaExceeded,
   readCacheStale,
 } from '../../lib/readCache';
@@ -79,10 +82,14 @@ export function UserProfile({ member, compact = false }: UserProfileProps) {
     openComposer,
     setActiveView,
     refreshProfile,
+    patchProfileLocal,
     toast,
   } = useApp();
   const isFr = language === 'fr';
   const isRn = language === 'rn';
+  const coverInputRef = useRef<HTMLInputElement | null>(null);
+  const avatarInputRef = useRef<HTMLInputElement | null>(null);
+  const [updatingPhoto, setUpdatingPhoto] = useState<'cover' | 'avatar' | null>(null);
 
   const [tab, setTab] = useState<'posts' | 'media' | 'achievements'>('posts');
   const [followerCount, setFollowerCount] = useState<number>(member.followersCount || 0);
@@ -117,12 +124,69 @@ export function UserProfile({ member, compact = false }: UserProfileProps) {
   const [savingAch, setSavingAch] = useState(false);
 
   const isSelf = user?.uid === member.uid;
+  const displayMember = isSelf && profile ? { ...member, ...profile } : member;
   const followId = user ? `${user.uid}_${member.uid}` : '';
   const canCreate = isSelf && can('posts.create');
 
+  const handleInstantPhotoChange = async (
+    e: React.ChangeEvent<HTMLInputElement>,
+    target: 'cover' | 'avatar'
+  ) => {
+    const file = e.target.files?.[0];
+    if (!file || !user || !isSelf) return;
+    setUpdatingPhoto(target);
+    try {
+      const compressed = await compressImageFile(
+        file,
+        target === 'cover' ? 1080 : 480,
+        target === 'cover' ? 160000 : 120000
+      );
+      const patch = target === 'cover' ? { coverPhotoUrl: compressed } : { photoUrl: compressed };
+      // Instant optimistic update everywhere in the app (Facebook-style)
+      patchProfileLocal(patch);
+      await updateDoc(doc(db, 'members', user.uid), {
+        ...patch,
+        updatedAt: serverTimestamp(),
+      });
+      markFirestoreHealthy();
+      toast(
+        target === 'cover'
+          ? isFr
+            ? 'Photo de couverture mise à jour !'
+            : isRn
+              ? 'Ifoto yo hejuru yahindutse!'
+              : 'Cover photo updated!'
+          : isFr
+            ? 'Photo de profil mise à jour !'
+            : isRn
+              ? 'Ifoto yawe yahindutse!'
+              : 'Profile photo updated!',
+        'success'
+      );
+    } catch (err) {
+      if (isQuotaExceededError(err)) {
+        markQuotaExceeded();
+        toast(
+          isFr
+            ? 'Limite temporaire de la base — réessayez dans un instant.'
+            : 'Database temporarily throttled — please retry shortly.',
+          'error'
+        );
+      } else {
+        toast(
+          isFr ? 'Impossible d’enregistrer la photo.' : 'Could not save photo.',
+          'error'
+        );
+      }
+    } finally {
+      setUpdatingPhoto(null);
+      e.target.value = '';
+    }
+  };
+
   useEffect(() => {
-    setAchievements(member.achievements || []);
-  }, [member.achievements]);
+    setAchievements(displayMember.achievements || []);
+  }, [displayMember.achievements]);
 
   // Follower count & follow status (skip during quota cooldown)
   useEffect(() => {
@@ -191,6 +255,7 @@ export function UserProfile({ member, compact = false }: UserProfileProps) {
     const unsub = onSnapshot(
       pQuery,
       (snap) => {
+        markFirestoreHealthy();
         const list = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<PostItem, 'id'>) }));
         list.sort((a, b) => (b.createdAt?.toMillis?.() || 0) - (a.createdAt?.toMillis?.() || 0));
         setPosts(list);
@@ -695,25 +760,81 @@ export function UserProfile({ member, compact = false }: UserProfileProps) {
   return (
     <div className="bg-white dark:bg-[#121314] border border-neutral-200 dark:border-[#222427] rounded-2xl overflow-hidden">
       {/* Cover banner */}
-      <div className={`${compact ? 'h-28' : 'h-40 sm:h-48'} relative bg-[#0D0E10] overflow-hidden`}>
+      <div className={`${compact ? 'h-28' : 'h-40 sm:h-48'} relative bg-[#0D0E10] overflow-hidden group`}>
         <MediaImage
-          src={member.coverPhotoUrl || BRAND_ASSETS.heroStage}
-          alt={`${member.displayName} cover`}
-          className="w-full h-full object-cover opacity-85"
-          onClick={() => openLightbox(member.coverPhotoUrl || BRAND_ASSETS.heroStage, member.displayName)}
+          src={displayMember.coverPhotoUrl || BRAND_ASSETS.heroStage}
+          alt={`${displayMember.displayName} cover`}
+          className="w-full h-full object-cover opacity-90 transition-opacity"
+          onClick={() => openLightbox(displayMember.coverPhotoUrl || BRAND_ASSETS.heroStage, displayMember.displayName)}
         />
-        <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-transparent to-transparent" />
+        <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-transparent to-transparent pointer-events-none" />
+        {isSelf && (
+          <>
+            <input
+              ref={coverInputRef}
+              type="file"
+              accept="image/*"
+              onChange={(e) => void handleInstantPhotoChange(e, 'cover')}
+              className="hidden"
+            />
+            <button
+              type="button"
+              disabled={updatingPhoto === 'cover'}
+              onClick={(e) => {
+                e.stopPropagation();
+                coverInputRef.current?.click();
+              }}
+              className="absolute bottom-3 right-3 z-10 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-black/70 hover:bg-black/85 text-white backdrop-blur-sm border border-white/15 transition-colors"
+            >
+              <Camera className="w-3.5 h-3.5" />
+              {updatingPhoto === 'cover'
+                ? isFr
+                  ? 'Enregistrement...'
+                  : 'Saving...'
+                : isFr
+                  ? 'Changer la couverture'
+                  : isRn
+                    ? 'Hindura ifoto'
+                    : 'Change cover'}
+            </button>
+          </>
+        )}
       </div>
 
       {/* Identity header */}
       <div className="px-4 sm:px-5 pb-4 sm:pb-5 min-w-0">
         <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3 -mt-10 relative z-10 mb-3">
-          <MediaImage
-            src={member.photoUrl || BRAND_ASSETS.logo}
-            alt={member.displayName}
-            className="w-20 h-20 rounded-2xl object-cover border-4 border-white dark:border-[#121314] bg-neutral-900 shrink-0"
-            onClick={() => openLightbox(member.photoUrl || BRAND_ASSETS.logo, member.displayName)}
-          />
+          <div className="relative w-20 h-20 shrink-0">
+            <MediaImage
+              src={displayMember.photoUrl || BRAND_ASSETS.logo}
+              alt={displayMember.displayName}
+              className="w-20 h-20 rounded-2xl object-cover border-4 border-white dark:border-[#121314] bg-neutral-900"
+              onClick={() => openLightbox(displayMember.photoUrl || BRAND_ASSETS.logo, displayMember.displayName)}
+            />
+            {isSelf && (
+              <>
+                <input
+                  ref={avatarInputRef}
+                  type="file"
+                  accept="image/*"
+                  onChange={(e) => void handleInstantPhotoChange(e, 'avatar')}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  disabled={updatingPhoto === 'avatar'}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    avatarInputRef.current?.click();
+                  }}
+                  title={isFr ? 'Changer la photo de profil' : 'Change profile photo'}
+                  className="absolute -bottom-1 -right-1 w-7 h-7 rounded-full bg-white dark:bg-[#22252A] border border-neutral-300 dark:border-neutral-600 flex items-center justify-center text-neutral-800 dark:text-white hover:bg-neutral-100 dark:hover:bg-[#2C3037] shadow-sm transition-colors"
+                >
+                  <Camera className="w-3.5 h-3.5" />
+                </button>
+              </>
+            )}
+          </div>
           <div className="flex items-center gap-2 flex-wrap self-start sm:self-end">
             {isSelf && posts.length > 0 && (
               <button

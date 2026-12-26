@@ -27,17 +27,17 @@ import { PWAInstallButton } from '../components/PWAInstallButton';
 import { UserProfile } from '../components/social/UserProfile';
 import { useApp } from '../context/AppContext';
 import { BRAND_ASSETS } from '../lib/assets';
+import { resetCacheAndSyncFirebase } from '../lib/cacheReset';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import { compressImageFile } from '../lib/mediaUpload';
 import { buildGoogleMapsUrl, buildMemberDirectUrl } from '../lib/qrLinks';
 import {
-  clearAppCache,
   isQuotaExceededError,
+  markFirestoreHealthy,
   markQuotaExceeded,
   readCacheStale,
 } from '../lib/readCache';
 import { getRoleDisplayName, PERMISSION_CATALOG } from '../lib/rbac';
-import { clearSqliteLocalData } from '../lib/sqliteDb';
 import { DEPARTMENTS, DISCIPLINES, type PostItem } from '../lib/types';
 
 export function ProfileSettingsView() {
@@ -69,8 +69,10 @@ export function ProfileSettingsView() {
     disablePushNotifications,
     sendTestPushNotification,
     refreshProfile,
+    patchProfileLocal,
     openAuthModal,
     signOutUser,
+    isAdmin,
     toast,
   } = useApp();
   const isFr = language === 'fr';
@@ -92,6 +94,7 @@ export function ProfileSettingsView() {
   const [address, setAddress] = useState('');
   const [saving, setSaving] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [resettingCache, setResettingCache] = useState(false);
 
   useEffect(() => {
     if (profile) {
@@ -157,14 +160,68 @@ export function ProfileSettingsView() {
         target === 'cover' ? 1080 : 480,
         target === 'cover' ? 160000 : 120000
       );
+      const patch = target === 'cover' ? { coverPhotoUrl: compressed } : { photoUrl: compressed };
       if (target === 'cover') setCoverPhotoUrl(compressed);
       else setPhotoUrl(compressed);
-      toast(`${target === 'cover' ? 'Cover' : 'Profile'} photo ready — click Save Changes`, 'info');
+      patchProfileLocal(patch);
+      await updateDoc(doc(db, 'members', user.uid), {
+        ...patch,
+        updatedAt: serverTimestamp(),
+      });
+      markFirestoreHealthy();
+      toast(
+        target === 'cover'
+          ? isFr
+            ? 'Photo de couverture enregistrée automatiquement !'
+            : 'Cover photo saved automatically!'
+          : isFr
+            ? 'Photo de profil enregistrée automatiquement !'
+            : 'Profile photo saved automatically!',
+        'success'
+      );
     } catch (err) {
-      toast(err instanceof Error ? err.message : 'Unable to process image', 'error');
+      if (isQuotaExceededError(err)) {
+        markQuotaExceeded();
+        toast(
+          isFr
+            ? 'Base momentanément limitée — réessayez dans un instant.'
+            : 'Database temporarily throttled — retry shortly.',
+          'error'
+        );
+      } else {
+        toast(err instanceof Error ? err.message : 'Unable to save image', 'error');
+      }
     } finally {
       setUploading(false);
       e.target.value = '';
+    }
+  };
+
+  const handleRemovePhoto = async (target: 'avatar' | 'cover') => {
+    const nextVal = target === 'cover' ? '' : BRAND_ASSETS.logo;
+    const patch = target === 'cover' ? { coverPhotoUrl: nextVal } : { photoUrl: nextVal };
+    if (target === 'cover') setCoverPhotoUrl(nextVal);
+    else setPhotoUrl(nextVal);
+    patchProfileLocal(patch);
+    try {
+      await updateDoc(doc(db, 'members', user.uid), {
+        ...patch,
+        updatedAt: serverTimestamp(),
+      });
+      markFirestoreHealthy();
+      toast(
+        target === 'cover'
+          ? isFr
+            ? 'Photo de couverture retirée'
+            : 'Cover photo removed'
+          : isFr
+            ? 'Photo de profil réinitialisée'
+            : 'Profile photo reset',
+        'success'
+      );
+    } catch (err) {
+      if (isQuotaExceededError(err)) markQuotaExceeded();
+      toast(isFr ? 'Échec de mise à jour' : 'Could not update photo', 'error');
     }
   };
 
@@ -183,7 +240,7 @@ export function ProfileSettingsView() {
         .filter(Boolean)
         .slice(0, 16);
 
-      await updateDoc(doc(db, 'members', user.uid), {
+      const memberPatch = {
         displayName: displayName.trim().slice(0, 100),
         username: cleanUsername,
         department,
@@ -194,6 +251,10 @@ export function ProfileSettingsView() {
         achievements,
         privacyProfile,
         isArtist,
+      };
+      patchProfileLocal(memberPatch);
+      await updateDoc(doc(db, 'members', user.uid), {
+        ...memberPatch,
         updatedAt: serverTimestamp(),
       });
       await setDoc(doc(db, 'members', user.uid, 'private', 'contact'), {
@@ -203,15 +264,16 @@ export function ProfileSettingsView() {
         address: address.trim().slice(0, 200),
         updatedAt: serverTimestamp(),
       });
+      markFirestoreHealthy();
       await refreshProfile();
-      toast('Profile & contact settings saved', 'success');
+      toast(isFr ? 'Profil et paramètres enregistrés' : 'Profile & contact settings saved', 'success');
     } catch (error) {
       if (isQuotaExceededError(error)) {
         markQuotaExceeded();
         toast(
           isFr
-            ? 'Quota quotidien atteint. Réessayez après réinitialisation.'
-            : 'Daily database quota reached. Retry after reset.',
+            ? 'Base momentanément limitée. Réessayez dans un instant.'
+            : 'Database temporarily throttled. Retry shortly.',
           'info'
         );
       } else {
@@ -276,15 +338,35 @@ export function ProfileSettingsView() {
     }
   };
 
-  const handleClearLocalCache = () => {
-    const removed = clearAppCache();
-    void clearSqliteLocalData();
-    toast(
-      isFr
-        ? `Cache local et base SQLite vidés (${removed} élément${removed > 1 ? 's' : ''}).`
-        : `Local cache and SQLite cleared (${removed} item${removed > 1 ? 's' : ''}).`,
-      'success'
-    );
+  const handleClearLocalCache = async () => {
+    setResettingCache(true);
+    const result = await resetCacheAndSyncFirebase({
+      hasUser: Boolean(user),
+      isAdmin,
+    });
+    setResettingCache(false);
+    if (result.status === 'synced') {
+      toast(
+        isFr
+          ? 'Cache réinitialisé et synchronisé avec Firebase !'
+          : 'Cache reset and synced with Firebase!',
+        'success'
+      );
+    } else if (result.status === 'offline') {
+      toast(
+        isFr
+          ? 'Hors ligne — données locales conservées en sécurité.'
+          : 'Offline — local storage preserved safely.',
+        'info'
+      );
+    } else {
+      toast(
+        isFr
+          ? 'Synchronisation indisponible — cache hors ligne restauré.'
+          : 'Sync unavailable — offline cache restored.',
+        'info'
+      );
+    }
   };
 
   const handleResetForm = () => {
@@ -543,11 +625,18 @@ export function ProfileSettingsView() {
               </button>
               <button
                 type="button"
-                onClick={handleClearLocalCache}
-                className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium border border-neutral-300 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-[#191B1E]"
+                disabled={resettingCache}
+                onClick={() => void handleClearLocalCache()}
+                className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium border border-neutral-300 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-[#191B1E] disabled:opacity-50"
               >
-                <Database className="w-3.5 h-3.5" />
-                {isFr ? 'Vider le cache' : 'Clear Cache'}
+                <Database className={`w-3.5 h-3.5 ${resettingCache ? 'animate-spin' : ''}`} />
+                {resettingCache
+                  ? isFr
+                    ? 'Sync...'
+                    : 'Syncing...'
+                  : isFr
+                    ? 'Réinitialiser & Sync'
+                    : 'Reset & Sync'}
               </button>
             </div>
             <div className="flex justify-end">
@@ -688,7 +777,7 @@ export function ProfileSettingsView() {
                 {photoUrl && photoUrl !== BRAND_ASSETS.logo && (
                   <button
                     type="button"
-                    onClick={() => setPhotoUrl(BRAND_ASSETS.logo)}
+                    onClick={() => void handleRemovePhoto('avatar')}
                     title={isFr ? 'Réinitialiser photo' : 'Reset photo'}
                     className="inline-flex items-center gap-0.5 text-[11px] text-neutral-400 hover:text-[#C92335]"
                   >
@@ -718,7 +807,7 @@ export function ProfileSettingsView() {
                 {coverPhotoUrl && (
                   <button
                     type="button"
-                    onClick={() => setCoverPhotoUrl('')}
+                    onClick={() => void handleRemovePhoto('cover')}
                     title={isFr ? 'Retirer couverture' : 'Remove cover'}
                     className="inline-flex items-center gap-0.5 text-[11px] text-neutral-400 hover:text-[#C92335]"
                   >

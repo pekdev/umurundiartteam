@@ -41,6 +41,7 @@ import { buildEventDirectUrl, buildGoogleMapsUrl } from '../lib/qrLinks';
 import {
   isQuotaExceededError,
   isQuotaExceededRecently,
+  markFirestoreHealthy,
   markQuotaExceeded,
   readCache,
   readCacheStale,
@@ -104,6 +105,7 @@ export function ActivitiesView() {
         ? query(collection(db, 'events'), orderBy('date', 'asc'), limit(40))
         : query(collection(db, 'events'), where('visibility', '==', 'public'), limit(40));
       const snap = await getDocs(q);
+      markFirestoreHealthy();
       const list = snap.docs.map((d) => ({
         id: d.id,
         ...(d.data() as Omit<EventItem, 'id'>),
@@ -111,20 +113,11 @@ export function ActivitiesView() {
       setEvents(list);
       writeCache('events_v1', list);
 
-      if (user && !isQuotaExceededRecently()) {
-        const nextRsvp = new Set<string>();
-        for (const ev of list.slice(0, 10)) {
-          try {
-            const att = await getDoc(doc(db, 'events', ev.id, 'attendance', user.uid));
-            if (att.exists() && att.data().status !== 'excused') nextRsvp.add(ev.id);
-          } catch (err) {
-            if (isQuotaExceededError(err)) {
-              markQuotaExceeded();
-              break;
-            }
-          }
+      if (user) {
+        const cachedRsvp = readCache<string[]>(`rsvp_ids_${user.uid}`, 7 * 24 * 60 * 60 * 1000);
+        if (Array.isArray(cachedRsvp)) {
+          setRsvpedIds(new Set(cachedRsvp));
         }
-        setRsvpedIds(nextRsvp);
       }
     } catch (error) {
       if (isQuotaExceededError(error)) markQuotaExceeded();
@@ -194,11 +187,20 @@ export function ActivitiesView() {
         batch.delete(attRef);
         batch.update(evRef, { attendeesCount: increment(-1), updatedAt: serverTimestamp() });
         await batch.commit();
+        markFirestoreHealthy();
         setRsvpedIds((prev) => {
           const n = new Set(prev);
           n.delete(ev.id);
+          writeCache(`rsvp_ids_${user.uid}`, Array.from(n));
           return n;
         });
+        setEvents((prev) =>
+          prev.map((item) =>
+            item.id === ev.id
+              ? { ...item, attendeesCount: Math.max(0, (item.attendeesCount || 0) - 1) }
+              : item
+          )
+        );
         toast('Registration cancelled', 'info');
       } else {
         batch.set(attRef, {
@@ -213,10 +215,23 @@ export function ActivitiesView() {
           batch.update(evRef, { attendeesCount: increment(1), updatedAt: serverTimestamp() });
         }
         await batch.commit();
-        setRsvpedIds((prev) => new Set(prev).add(ev.id));
+        markFirestoreHealthy();
+        setRsvpedIds((prev) => {
+          const n = new Set(prev).add(ev.id);
+          writeCache(`rsvp_ids_${user.uid}`, Array.from(n));
+          return n;
+        });
+        if (!already) {
+          setEvents((prev) =>
+            prev.map((item) =>
+              item.id === ev.id
+                ? { ...item, attendeesCount: (item.attendeesCount || 0) + 1 }
+                : item
+            )
+          );
+        }
         toast(method === 'qr' ? 'Checked in as present!' : 'Registered for event', 'success');
       }
-      await loadEvents();
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, `events/${ev.id}/attendance/${user.uid}`);
     }

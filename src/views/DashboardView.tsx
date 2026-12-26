@@ -26,10 +26,12 @@ import { MediaImage } from '../components/MediaImage';
 import { useApp } from '../context/AppContext';
 import { DEFAULT_SHOWCASE_ITEMS, setGalleryPresetFilter } from '../lib/aboutData';
 import { BRAND_ASSETS } from '../lib/assets';
+import { CACHE_SYNCED_EVENT } from '../lib/cacheReset';
 import { db } from '../lib/firebase';
 import {
   isQuotaExceededError,
   isQuotaExceededRecently,
+  markFirestoreHealthy,
   markQuotaExceeded,
   readCache,
   readCacheStale,
@@ -99,11 +101,30 @@ export function DashboardView() {
   const [partnersCount, setPartnersCount] = useState(0);
   const [analytics, setAnalytics] = useState<AnalyticsData | null>(null);
 
-  // Reuse cached About Us settings with zero extra Firestore reads
-  const cachedAbout = useMemo(
-    () => readCacheStale<Partial<AboutSettings>>('about_settings_v1'),
-    []
+  // Reuse cached About Us settings and react immediately to live cover/info edits
+  const [cachedAbout, setCachedAbout] = useState<Partial<AboutSettings> | null>(() =>
+    readCacheStale<Partial<AboutSettings>>('about_settings_v1')
   );
+
+  useEffect(() => {
+    const onAboutUpdated = (ev: Event) => {
+      const detail = (ev as CustomEvent<Partial<AboutSettings>>).detail;
+      if (detail) setCachedAbout(detail);
+    };
+    const onProfileUpdated = (ev: Event) => {
+      const detail = (ev as CustomEvent<MemberPublic>).detail;
+      if (!detail?.uid) return;
+      setMembers((prev) =>
+        prev.map((m) => (m.uid === detail.uid || m.id === detail.uid ? { ...m, ...detail } : m))
+      );
+    };
+    window.addEventListener('umurundi:about-updated', onAboutUpdated);
+    window.addEventListener('umurundi:profile-updated', onProfileUpdated);
+    return () => {
+      window.removeEventListener('umurundi:about-updated', onAboutUpdated);
+      window.removeEventListener('umurundi:profile-updated', onProfileUpdated);
+    };
+  }, []);
 
   const heroImageUrl = cachedAbout?.heroImageUrl || BRAND_ASSETS.heroStage;
   const locationLabel = cachedAbout?.locationLabel || 'Ngozi, Burundi';
@@ -129,12 +150,26 @@ export function DashboardView() {
       },
       syncedAt?: number | null
     ) => {
+      const hasFallbackData =
+        fallbackInput.members.length > 0 ||
+        fallbackInput.events.length > 0 ||
+        fallbackInput.posts.length > 0 ||
+        fallbackInput.projects.length > 0;
+
       const fromSqlite = await getDashboardAnalyticsFromSqlite(localeTag);
-      if (fromSqlite) {
+      const sqliteHasData = Boolean(
+        fromSqlite &&
+          (fromSqlite.totalPosts > 0 ||
+            fromSqlite.eventStatusBreakdown.length > 0 ||
+            fromSqlite.departmentStats.length > 0 ||
+            fromSqlite.projectProgress.length > 0)
+      );
+
+      if (fromSqlite && (sqliteHasData || !hasFallbackData)) {
         setAnalytics(syncedAt ? { ...fromSqlite, lastSyncedAt: syncedAt } : fromSqlite);
       } else {
         const fb = computeDashboardAnalyticsFallback(fallbackInput, localeTag);
-        setAnalytics({ ...fb, lastSyncedAt: syncedAt ?? null });
+        setAnalytics({ ...fb, lastSyncedAt: syncedAt ?? fromSqlite?.lastSyncedAt ?? null });
       }
     },
     [localeTag]
@@ -157,7 +192,7 @@ export function DashboardView() {
         return;
       }
       if (isQuotaExceededRecently()) {
-        if (opts?.manual) {
+        if (opts?.manual && isAdmin) {
           toast(
             pick(
               'Database quota reached — using local SQLite snapshot.',
@@ -208,6 +243,7 @@ export function DashboardView() {
           getDocs(postsQ),
           getDocs(annQ),
         ]);
+        markFirestoreHealthy();
 
         let fetchedProjects: ProjectItem[] = [];
         let prCount = 0;
@@ -295,7 +331,7 @@ export function DashboardView() {
       } catch (err) {
         if (isQuotaExceededError(err)) {
           markQuotaExceeded();
-          if (opts?.manual) {
+          if (opts?.manual && isAdmin) {
             toast(
               pick(
                 'Daily database quota reached — using local SQLite data.',
@@ -360,20 +396,41 @@ export function DashboardView() {
         );
         setLoading(false);
       } else if (stale) {
+        const staleMembers = stale.members || [];
+        const staleEvents = stale.events || [];
+        const stalePosts = stale.posts || [];
+        const staleAnnouncements = stale.announcements || [];
         const staleProjects = stale.projects || [];
-        setMembers(stale.members || []);
-        setEvents(stale.events || []);
-        setPosts(stale.posts || []);
-        setAnnouncements(stale.announcements || []);
+        const stalePartners = stale.partnersCount || 0;
+
+        setMembers(staleMembers);
+        setEvents(staleEvents);
+        setPosts(stalePosts);
+        setAnnouncements(staleAnnouncements);
         setProjects(staleProjects);
         setProjectsCount(stale.projectsCount || staleProjects.length);
-        setPartnersCount(stale.partnersCount || 0);
-        await refreshAnalyticsFromLocal({
-          members: stale.members || [],
-          events: stale.events || [],
-          posts: stale.posts || [],
+        setPartnersCount(stalePartners);
+
+        // Immediately hydrate local SQLite from existing cached snapshot (0 Firestore reads)
+        const seededAt = await syncDashboardSnapshotToSqlite({
+          members: staleMembers,
+          events: staleEvents,
+          posts: stalePosts,
+          announcements: staleAnnouncements,
           projects: staleProjects,
+          partnersCount: stalePartners,
+          scope: currentScope,
         });
+
+        await refreshAnalyticsFromLocal(
+          {
+            members: staleMembers,
+            events: staleEvents,
+            posts: stalePosts,
+            projects: staleProjects,
+          },
+          seededAt
+        );
         setLoading(false);
       }
 
@@ -433,8 +490,33 @@ export function DashboardView() {
         });
       }
     };
+    const onCacheSynced = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ payload?: DashboardCachePayload; syncedAt?: number }>).detail;
+      const p = detail?.payload;
+      if (!p) return;
+      setMembers(p.members || []);
+      setEvents(p.events || []);
+      setPosts(p.posts || []);
+      setAnnouncements(p.announcements || []);
+      setProjects(p.projects || []);
+      setProjectsCount(p.projectsCount || (p.projects || []).length);
+      setPartnersCount(p.partnersCount || 0);
+      void refreshAnalyticsFromLocal(
+        {
+          members: p.members || [],
+          events: p.events || [],
+          posts: p.posts || [],
+          projects: p.projects || [],
+        },
+        detail.syncedAt
+      );
+    };
     window.addEventListener(LOCAL_RECORD_DELETED_EVENT, onDeleted);
-    return () => window.removeEventListener(LOCAL_RECORD_DELETED_EVENT, onDeleted);
+    window.addEventListener(CACHE_SYNCED_EVENT, onCacheSynced);
+    return () => {
+      window.removeEventListener(LOCAL_RECORD_DELETED_EVENT, onDeleted);
+      window.removeEventListener(CACHE_SYNCED_EVENT, onCacheSynced);
+    };
   }, [analytics?.lastSyncedAt, events, members, posts, projects, refreshAnalyticsFromLocal]);
 
   const artistCount = members.filter((m) => m.isArtist).length;
@@ -696,16 +778,18 @@ export function DashboardView() {
         </div>
       </section>
 
-      {/* 3. Dynamic Engagement & Activities Analytics (Firebase → Local SQLite PWA) */}
-      <DashboardAnalytics
-        analytics={analytics}
-        loading={loading}
-        syncing={syncing}
-        isSignedIn={Boolean(user)}
-        isOnline={isOnline}
-        onSync={() => void syncFromFirebase({ manual: true })}
-        onNavigate={setActiveView}
-      />
+      {/* 3. Dynamic Engagement & Activities Analytics (signed-in members & staff only) */}
+      {user && (
+        <DashboardAnalytics
+          analytics={analytics}
+          loading={loading}
+          syncing={syncing}
+          isSignedIn={Boolean(user)}
+          isOnline={isOnline}
+          onSync={() => void syncFromFirebase({ manual: true })}
+          onNavigate={setActiveView}
+        />
+      )}
 
       {/* 4. Curated Artistic Disciplines Showcase (links directly to filtered Gallery) */}
       <section className="space-y-4">

@@ -69,12 +69,14 @@ import {
   clearQuotaExceeded,
   isQuotaExceededError,
   isQuotaExceededRecently,
+  markFirestoreHealthy,
   markQuotaExceeded,
   readCache,
   readCacheStale,
   subscribeQuotaExceeded,
   writeCache,
 } from '../lib/readCache';
+import { writeSqliteSetting } from '../lib/sqliteDb';
 import type {
   AppView,
   BrandingSettings,
@@ -113,7 +115,8 @@ interface AppContextValue {
   refreshRoles: () => Promise<void>;
   getIdToken: () => Promise<string | null>;
   branding: { orgName: string; tagline: string; logoUrl: string };
-  refreshBranding: () => Promise<void>;
+  refreshBranding: (force?: boolean) => Promise<void>;
+  patchBrandingLocal: (patch: Partial<{ orgName: string; tagline: string; logoUrl: string }>) => void;
   notifications: NotificationItem[];
   simulatedNotifications: Array<RichPushAlert & { isRead: boolean }>;
   markSimulatedNotificationsRead: () => void;
@@ -162,6 +165,7 @@ interface AppContextValue {
   resetPasswordEmail: (email: string) => Promise<boolean>;
   signOutUser: () => Promise<void>;
   refreshProfile: () => Promise<void>;
+  patchProfileLocal: (patch: Partial<MemberPublic>) => void;
   toast: (text: string, kind?: 'success' | 'error' | 'info') => void;
   toasts: ToastMessage[];
   dismissToast: (id: string) => void;
@@ -322,6 +326,25 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     brandingLogoRef.current = branding.logoUrl;
   }, [branding.logoUrl]);
 
+  const patchBrandingLocal = useCallback(
+    (patch: Partial<{ orgName: string; tagline: string; logoUrl: string }>) => {
+      setBranding((prev) => {
+        const next = {
+          orgName: patch.orgName ?? prev.orgName,
+          tagline: patch.tagline ?? prev.tagline,
+          logoUrl: patch.logoUrl ?? prev.logoUrl,
+        };
+        writeCache('branding_v1', next);
+        void writeSqliteSetting('branding', next);
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('umurundi:branding-updated', { detail: next }));
+        }
+        return next;
+      });
+    },
+    []
+  );
+
   const refreshBranding = useCallback(async (force = false) => {
     if (!force) {
       const cached = readCache<typeof DEFAULT_BRANDING>('branding_v1', 30 * 60 * 1000);
@@ -333,6 +356,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     if (isQuotaExceededRecently()) return;
     try {
       const snap = await getDoc(doc(db, 'settings', 'branding'));
+      markFirestoreHealthy();
       if (snap.exists()) {
         const data = snap.data() as BrandingSettings;
         const next = {
@@ -342,6 +366,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         };
         setBranding(next);
         writeCache('branding_v1', next);
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('umurundi:branding-updated', { detail: next }));
+        }
       }
     } catch (err) {
       if (isQuotaExceededError(err)) markQuotaExceeded();
@@ -349,8 +376,31 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   useEffect(() => {
-    void refreshBranding();
-  }, [refreshBranding]);
+    const unsub = onSnapshot(
+      doc(db, 'settings', 'branding'),
+      (snap) => {
+        markFirestoreHealthy();
+        if (snap.exists()) {
+          const data = snap.data() as BrandingSettings;
+          const next = {
+            orgName: data.orgName || DEFAULT_BRANDING.orgName,
+            tagline: data.tagline || DEFAULT_BRANDING.tagline,
+            logoUrl: data.logoUrl || DEFAULT_BRANDING.logoUrl,
+          };
+          setBranding(next);
+          writeCache('branding_v1', next);
+          void writeSqliteSetting('branding', next);
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('umurundi:branding-updated', { detail: next }));
+          }
+        }
+      },
+      (err) => {
+        if (isQuotaExceededError(err)) markQuotaExceeded();
+      }
+    );
+    return unsub;
+  }, []);
 
   // Cached, bounded loader for dynamic RBAC roles (saves ~16+ live read units per mount)
   const refreshRoles = useCallback(async (force = false) => {
@@ -869,6 +919,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const unsub = onSnapshot(
       q,
       (snap) => {
+        markFirestoreHealthy();
         const list = snap.docs.map((d) => ({
           id: d.id,
           ...(d.data() as Omit<NotificationItem, 'id'>),
@@ -908,16 +959,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     return unsub;
   }, [authReady, user, triggerRichPushAlert]);
 
-  // Real-time listener on user_roles/{uid} & members/{uid} so role/suspension updates reflect instantly
+  // Real-time listener on user_roles/{uid} & members/{uid} so role/profile/cover updates reflect instantly
   useEffect(() => {
     if (!user) {
       setAssignedRoleSlugs(['visitor']);
       return;
     }
-    if (isQuotaExceededRecently()) return;
     const unsubRole = onSnapshot(
       doc(db, 'user_roles', user.uid),
       (snap) => {
+        markFirestoreHealthy();
         if (snap.exists()) {
           const data = snap.data() as { roleSlugs?: string[] };
           if (Array.isArray(data.roleSlugs) && data.roleSlugs.length > 0) {
@@ -934,10 +985,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const unsubMember = onSnapshot(
       doc(db, 'members', user.uid),
       (snap) => {
+        markFirestoreHealthy();
         if (snap.exists()) {
           const nextProfile = { id: snap.id, ...(snap.data() as Omit<MemberPublic, 'id'>) };
           setProfile(nextProfile);
           writeCache(`member_profile_${user.uid}`, nextProfile);
+          window.dispatchEvent(new CustomEvent('umurundi:profile-updated', { detail: nextProfile }));
         }
       },
       (err) => {
@@ -1151,6 +1204,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     if (user) await loadUserProfile(user);
   }, [user, loadUserProfile]);
 
+  const patchProfileLocal = useCallback(
+    (patch: Partial<MemberPublic>) => {
+      setProfile((prev) => {
+        if (!prev) return prev;
+        const next: MemberPublic = { ...prev, ...patch };
+        if (user?.uid) {
+          writeCache(`member_profile_${user.uid}`, next);
+        }
+        window.dispatchEvent(new CustomEvent('umurundi:profile-updated', { detail: next }));
+        return next;
+      });
+    },
+    [user]
+  );
+
   const getIdToken = useCallback(async (): Promise<string | null> => {
     if (!auth.currentUser) return null;
     try {
@@ -1356,6 +1424,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         getIdToken,
         branding,
         refreshBranding,
+        patchBrandingLocal,
         notifications,
         simulatedNotifications,
         markSimulatedNotificationsRead,
@@ -1395,6 +1464,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         resetPasswordEmail,
         signOutUser,
         refreshProfile,
+        patchProfileLocal,
         toast,
         toasts,
         dismissToast,

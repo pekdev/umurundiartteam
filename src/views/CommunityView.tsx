@@ -37,6 +37,7 @@ import {
   getCachedLikedIds,
   isQuotaExceededError,
   isQuotaExceededRecently,
+  markFirestoreHealthy,
   markQuotaExceeded,
   readCache,
   readCacheStale,
@@ -127,10 +128,6 @@ export function CommunityView() {
 
   // Main unified feed listener (single source of truth: posts collection)
   useEffect(() => {
-    if (isQuotaExceededRecently()) {
-      setLoading(false);
-      return;
-    }
     const q = user
       ? query(
           collection(db, 'posts'),
@@ -147,6 +144,7 @@ export function CommunityView() {
     const unsub = onSnapshot(
       q,
       (snap) => {
+        markFirestoreHealthy();
         const list = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<PostItem, 'id'>) }));
         setPublicPosts(list);
         writeCache('community_posts_v1', list.slice(0, 20));
@@ -159,6 +157,19 @@ export function CommunityView() {
     );
     return unsub;
   }, [user, feedLimit]);
+
+  // React instantly to profile/cover updates
+  useEffect(() => {
+    const onProfileUpdated = (ev: Event) => {
+      const detail = (ev as CustomEvent<MemberPublic>).detail;
+      if (!detail?.uid) return;
+      setMembersDir((prev) =>
+        prev.map((m) => (m.uid === detail.uid || m.id === detail.uid ? { ...m, ...detail } : m))
+      );
+    };
+    window.addEventListener('umurundi:profile-updated', onProfileUpdated);
+    return () => window.removeEventListener('umurundi:profile-updated', onProfileUpdated);
+  }, []);
 
   // Signed-in user's private posts merged into their feed
   useEffect(() => {
@@ -320,7 +331,7 @@ export function CommunityView() {
     setCleaningDups(false);
   };
 
-  // Check liked state using cached Set + single-doc getDoc ONLY for unseen posts
+  // Hydrate liked state from local cache with zero extra per-post Firestore reads
   useEffect(() => {
     if (!user) {
       setLikedIds(new Set());
@@ -328,41 +339,7 @@ export function CommunityView() {
       return;
     }
     setLikedIds(getCachedLikedIds(user.uid));
-    if (allPosts.length === 0 || isQuotaExceededRecently()) return;
-    const unseen = allPosts
-      .slice(0, 12)
-      .filter((p) => !checkedLikeIdsRef.current.has(p.id));
-    if (unseen.length === 0) return;
-
-    let active = true;
-    async function checkLikes() {
-      const foundLiked: string[] = [];
-      for (const p of unseen) {
-        checkedLikeIdsRef.current.add(p.id);
-        try {
-          const snap = await getDoc(doc(db, 'posts', p.id, 'likes', user!.uid));
-          if (snap.exists()) foundLiked.push(p.id);
-        } catch (err) {
-          if (isQuotaExceededError(err)) {
-            markQuotaExceeded();
-            break;
-          }
-        }
-      }
-      if (active && foundLiked.length > 0) {
-        setLikedIds((prev) => {
-          const next = new Set(prev);
-          for (const id of foundLiked) next.add(id);
-          setCachedLikedIds(user!.uid, next);
-          return next;
-        });
-      }
-    }
-    void checkLikes();
-    return () => {
-      active = false;
-    };
-  }, [user, allPosts]);
+  }, [user]);
 
   // Trending hashtags computed live from posts
   const trendingTags = useMemo(() => {

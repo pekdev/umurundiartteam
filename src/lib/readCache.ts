@@ -178,7 +178,13 @@ function readStoredQuotaUntil(): number {
   if (typeof window === 'undefined') return 0;
   try {
     const val = Number(window.localStorage.getItem(QUOTA_KEY) || 0);
-    return Number.isFinite(val) ? val : 0;
+    if (!Number.isFinite(val) || val <= 0) return 0;
+    // Clear stale long cooldowns (> 90s remaining) left over from older versions
+    if (val - Date.now() > 90 * 1000) {
+      window.localStorage.removeItem(QUOTA_KEY);
+      return 0;
+    }
+    return val;
   } catch {
     return 0;
   }
@@ -188,7 +194,7 @@ type QuotaListener = (limited: boolean) => void;
 const quotaListeners = new Set<QuotaListener>();
 let quotaLimitedUntil = readStoredQuotaUntil();
 
-export function markQuotaExceeded(cooldownMs = 10 * 60 * 1000): void {
+export function markQuotaExceeded(cooldownMs = 45 * 1000): void {
   quotaLimitedUntil = Date.now() + cooldownMs;
   if (typeof window !== 'undefined') {
     try {
@@ -212,7 +218,17 @@ export function clearQuotaExceeded(): void {
   for (const cb of quotaListeners) cb(false);
 }
 
+export function markFirestoreHealthy(): void {
+  if (quotaLimitedUntil > 0) {
+    clearQuotaExceeded();
+  }
+}
+
 export function isQuotaExceededRecently(): boolean {
+  if (quotaLimitedUntil > 0 && Date.now() >= quotaLimitedUntil) {
+    clearQuotaExceeded();
+    return false;
+  }
   return Date.now() < quotaLimitedUntil;
 }
 

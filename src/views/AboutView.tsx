@@ -14,6 +14,7 @@ import {
   updateDoc,
 } from 'firebase/firestore';
 import {
+  Camera,
   Edit3,
   Mail,
   Plus,
@@ -36,11 +37,18 @@ import { compressImageFile } from '../lib/mediaUpload';
 import {
   isQuotaExceededError,
   isQuotaExceededRecently,
+  markFirestoreHealthy,
   markQuotaExceeded,
   readCache,
   readCacheStale,
   writeCache,
 } from '../lib/readCache';
+import {
+  readSqliteCollection,
+  readSqliteSetting,
+  syncSqliteCollection,
+  writeSqliteSetting,
+} from '../lib/sqliteDb';
 import {
   DEPARTMENTS,
   type AboutMember,
@@ -95,6 +103,10 @@ export function AboutView() {
         setAbout({ ...DEFAULT_ABOUT_SETTINGS, ...fresh });
         return;
       }
+      const fromSqlite = await readSqliteSetting<EditableAbout>('about');
+      if (fromSqlite) {
+        setAbout({ ...DEFAULT_ABOUT_SETTINGS, ...fromSqlite });
+      }
     }
     if (isQuotaExceededRecently()) return;
     try {
@@ -122,6 +134,7 @@ export function AboutView() {
         };
         setAbout(merged);
         writeCache('about_settings_v1', merged);
+        void writeSqliteSetting('about', merged);
       }
     } catch (err) {
       if (isQuotaExceededError(err)) markQuotaExceeded();
@@ -136,6 +149,11 @@ export function AboutView() {
         setLoadingTeam(false);
         return;
       }
+      const fromSqlite = await readSqliteCollection<AboutMember>('about_members');
+      if (fromSqlite.length > 0) {
+        setTeam(fromSqlite);
+        setLoadingTeam(false);
+      }
     }
     if (isQuotaExceededRecently()) {
       setLoadingTeam(false);
@@ -149,6 +167,7 @@ export function AboutView() {
       const list = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<AboutMember, 'id'>) }));
       setTeam(list);
       writeCache('about_members_v1', list);
+      void syncSqliteCollection('about_members', list);
     } catch (err) {
       if (isQuotaExceededError(err)) markQuotaExceeded();
       else console.warn('About team load warning:', err);
@@ -160,6 +179,17 @@ export function AboutView() {
   useEffect(() => {
     void loadAbout();
     void loadTeam();
+    const onBrandingUpdated = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ orgName?: string; tagline?: string; logoUrl?: string }>).detail;
+      if (detail?.logoUrl) {
+        setAbout((prev) => ({
+          ...prev,
+          logoUrl: detail.logoUrl || prev.logoUrl,
+        }));
+      }
+    };
+    window.addEventListener('umurundi:branding-updated', onBrandingUpdated);
+    return () => window.removeEventListener('umurundi:branding-updated', onBrandingUpdated);
   }, []);
 
   const openEditAbout = () => {
@@ -177,10 +207,23 @@ export function AboutView() {
     setUploadingHero(true);
     try {
       const compressed = await compressImageFile(file, 1080, 140000);
+      const nextAbout: EditableAbout = { ...about, heroImageUrl: compressed };
       setDraft((prev) => ({ ...prev, heroImageUrl: compressed }));
-      toast('Banner photo ready — click Save Changes', 'info');
+      if (user && isAdmin) {
+        setAbout(nextAbout);
+        writeCache('about_settings_v1', nextAbout);
+        window.dispatchEvent(new CustomEvent('umurundi:about-updated', { detail: nextAbout }));
+        await setDoc(doc(db, 'settings', 'about'), {
+          ...nextAbout,
+          updatedBy: user.uid,
+          updatedAt: serverTimestamp(),
+        });
+        markFirestoreHealthy();
+        toast('Cover photo updated everywhere!', 'success');
+      }
     } catch (err) {
-      toast(err instanceof Error ? err.message : 'Unable to load image', 'error');
+      if (isQuotaExceededError(err)) markQuotaExceeded();
+      toast(err instanceof Error ? err.message : 'Unable to save cover photo', 'error');
     } finally {
       setUploadingHero(false);
       e.target.value = '';
@@ -245,8 +288,11 @@ export function AboutView() {
         updatedBy: user.uid,
         updatedAt: serverTimestamp(),
       });
+      markFirestoreHealthy();
       setAbout(payload);
       writeCache('about_settings_v1', payload);
+      void writeSqliteSetting('about', payload);
+      window.dispatchEvent(new CustomEvent('umurundi:about-updated', { detail: payload }));
       setEditAboutOpen(false);
       toast('About Us page updated successfully', 'success');
     } catch (error) {
@@ -397,6 +443,22 @@ export function AboutView() {
           </div>
           {isAdmin && (
             <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <input
+                ref={heroFileRef}
+                type="file"
+                accept="image/*"
+                onChange={(e) => void handleHeroUpload(e)}
+                className="hidden"
+              />
+              <button
+                type="button"
+                disabled={uploadingHero}
+                onClick={() => heroFileRef.current?.click()}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold bg-black/70 hover:bg-black/85 text-white border border-white/20 backdrop-blur-sm transition-colors"
+              >
+                <Camera className="w-3.5 h-3.5" />
+                {uploadingHero ? 'Saving...' : 'Change Cover'}
+              </button>
               <button
                 type="button"
                 onClick={openEditAbout}
@@ -656,13 +718,6 @@ export function AboutView() {
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
                   <span className="text-xs text-neutral-500">Hero Banner Photo</span>
-                  <input
-                    ref={heroFileRef}
-                    type="file"
-                    accept="image/*"
-                    onChange={(e) => void handleHeroUpload(e)}
-                    className="hidden"
-                  />
                   <button
                     type="button"
                     disabled={uploadingHero}
