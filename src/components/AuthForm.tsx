@@ -239,7 +239,7 @@ export function AuthForm({ initialTab = 'signin' }: AuthFormProps) {
 
       {tab === 'register' && (
         <p className="text-[11px] text-neutral-500 text-center leading-relaxed">
-          New accounts start as pending visitors until approved by UMURUNDI ART TEAM leadership.
+          New accounts start immediately as Authenticated Users so you can like, comment, follow, and submit content for review. Official Member and Artist badges are granted by leadership.
         </p>
       )}
     </div>

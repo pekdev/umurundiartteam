@@ -7,29 +7,49 @@ import { UserProfile } from '../components/social/UserProfile';
 import { useApp } from '../context/AppContext';
 import { BRAND_ASSETS } from '../lib/assets';
 import { db } from '../lib/firebase';
+import {
+  isQuotaExceededError,
+  isQuotaExceededRecently,
+  markQuotaExceeded,
+  readCache,
+  readCacheStale,
+  writeCache,
+} from '../lib/readCache';
 import { DISCIPLINES, type MemberPublic } from '../lib/types';
 
 export function ArtistsView() {
   const { user, can, openLightbox, openComposer } = useApp();
-  const [artists, setArtists] = useState<MemberPublic[]>([]);
+  const [artists, setArtists] = useState<MemberPublic[]>(() => readCacheStale<MemberPublic[]>('artists_v1') || []);
   const [filterDisc, setFilterDisc] = useState('All');
   const [selected, setSelected] = useState<MemberPublic | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(() => !readCacheStale<MemberPublic[]>('artists_v1'));
 
   useEffect(() => {
     let active = true;
+    const fresh = readCache<MemberPublic[]>('artists_v1', 5 * 60 * 1000);
+    if (fresh) {
+      setArtists(fresh);
+      setLoading(false);
+      return;
+    }
+    if (isQuotaExceededRecently()) {
+      setLoading(false);
+      return;
+    }
     async function load() {
       try {
         const snap = await getDocs(
-          query(collection(db, 'members'), where('status', '==', 'active'), limit(50))
+          query(collection(db, 'members'), where('status', '==', 'active'), limit(40))
         );
         if (!active) return;
         const list = snap.docs
           .map((d) => ({ id: d.id, ...(d.data() as MemberPublic) }))
           .filter((m) => m.isArtist);
         setArtists(list);
+        writeCache('artists_v1', list);
       } catch (err) {
-        console.error(err);
+        if (isQuotaExceededError(err)) markQuotaExceeded();
+        else console.warn('Artists load warning:', err);
       } finally {
         if (active) setLoading(false);
       }

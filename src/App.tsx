@@ -33,6 +33,7 @@ function MainRouter() {
     closeComposer,
     authModalOpen,
     authModalTab,
+    authModalReason,
     closeAuthModal,
   } = useApp();
 
@@ -109,6 +110,11 @@ function MainRouter() {
         title={branding.orgName}
         maxWidthClass="max-w-md"
       >
+        {authModalReason && (
+          <div className="mb-3 rounded-xl border border-[#168447]/30 bg-[#168447]/10 px-3.5 py-2.5 text-xs text-neutral-800 dark:text-neutral-200 leading-relaxed">
+            {authModalReason}
+          </div>
+        )}
         <AuthForm initialTab={authModalTab} />
       </Modal>
     </>

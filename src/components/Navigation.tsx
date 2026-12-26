@@ -45,30 +45,40 @@ interface NavEntry {
   labelKey: string;
   icon: typeof Home;
   section: 'core' | 'org' | 'media' | 'admin';
+  /** Hidden from unauthenticated public visitors */
+  authOnly?: boolean;
+  /** Required permissions (user needs at least one) */
   requiredAnyPerm?: string[];
 }
 
 const NAV_ITEMS: NavEntry[] = [
+  // Public visitor essentials + core
   { id: 'dashboard', labelKey: 'nav.dashboard', icon: Home, section: 'core' },
   { id: 'community', labelKey: 'nav.community', icon: Compass, section: 'core' },
   { id: 'activities', labelKey: 'nav.activities', icon: CalendarDays, section: 'core' },
-  { id: 'communications', labelKey: 'nav.communications', icon: Megaphone, section: 'core' },
-  { id: 'ai', labelKey: 'nav.ai', icon: Sparkles, section: 'core' },
-  { id: 'support', labelKey: 'nav.support', icon: Heart, section: 'core' },
-  { id: 'messages', labelKey: 'nav.messages', icon: MessageSquare, section: 'core', requiredAnyPerm: ['messages.internal'] },
-  { id: 'members', labelKey: 'nav.members', icon: Users, section: 'org' },
   { id: 'artists', labelKey: 'nav.artists', icon: Mic2, section: 'org' },
-  { id: 'departments', labelKey: 'nav.departments', icon: Layers, section: 'org' },
-  { id: 'projects', labelKey: 'nav.projects', icon: FolderKanban, section: 'org', requiredAnyPerm: ['messages.internal', 'activities.create', 'artists.update'] },
-  { id: 'tasks', labelKey: 'nav.tasks', icon: CheckSquare, section: 'org', requiredAnyPerm: ['messages.internal', 'tasks.manage'] },
-  { id: 'music', labelKey: 'nav.music', icon: Music, section: 'media' },
   { id: 'gallery', labelKey: 'nav.gallery', icon: Images, section: 'media' },
-  { id: 'documents', labelKey: 'nav.documents', icon: FileText, section: 'media', requiredAnyPerm: ['documents.read'] },
-  { id: 'partners', labelKey: 'nav.partners', icon: Handshake, section: 'media' },
-  { id: 'finances', labelKey: 'nav.finances', icon: Wallet, section: 'admin', requiredAnyPerm: ['finances.read'] },
+  { id: 'music', labelKey: 'nav.music', icon: Music, section: 'media' },
+  { id: 'support', labelKey: 'nav.support', icon: Heart, section: 'core' },
+  { id: 'ai', labelKey: 'nav.ai', icon: Sparkles, section: 'core' },
   { id: 'about', labelKey: 'nav.about', icon: Info, section: 'media' },
-  { id: 'admin', labelKey: 'nav.admin', icon: ShieldCheck, section: 'admin', requiredAnyPerm: ['users.read', 'roles.manage', 'audit.read', 'settings.manage', 'posts.moderate'] },
-  { id: 'profile', labelKey: 'nav.profile', icon: UserCircle, section: 'core' },
+
+  // Signed-in community & profile
+  { id: 'communications', labelKey: 'nav.communications', icon: Megaphone, section: 'core', authOnly: true },
+  { id: 'departments', labelKey: 'nav.departments', icon: Layers, section: 'org', authOnly: true },
+  { id: 'profile', labelKey: 'nav.profile', icon: UserCircle, section: 'core', authOnly: true },
+
+  // Official member / internal workspace
+  { id: 'members', labelKey: 'nav.members', icon: Users, section: 'org', authOnly: true, requiredAnyPerm: ['messages.internal', 'users.read'] },
+  { id: 'partners', labelKey: 'nav.partners', icon: Handshake, section: 'media', authOnly: true, requiredAnyPerm: ['messages.internal', 'users.read'] },
+  { id: 'messages', labelKey: 'nav.messages', icon: MessageSquare, section: 'core', authOnly: true, requiredAnyPerm: ['messages.internal'] },
+  { id: 'projects', labelKey: 'nav.projects', icon: FolderKanban, section: 'org', authOnly: true, requiredAnyPerm: ['messages.internal', 'activities.create', 'artists.update'] },
+  { id: 'tasks', labelKey: 'nav.tasks', icon: CheckSquare, section: 'org', authOnly: true, requiredAnyPerm: ['messages.internal', 'tasks.manage'] },
+  { id: 'documents', labelKey: 'nav.documents', icon: FileText, section: 'media', authOnly: true, requiredAnyPerm: ['documents.read', 'documents.internal.read'] },
+
+  // Leadership & administration
+  { id: 'finances', labelKey: 'nav.finances', icon: Wallet, section: 'admin', authOnly: true, requiredAnyPerm: ['finances.read'] },
+  { id: 'admin', labelKey: 'nav.admin', icon: ShieldCheck, section: 'admin', authOnly: true, requiredAnyPerm: ['users.read', 'roles.manage', 'audit.read', 'settings.manage', 'posts.moderate'] },
 ];
 
 export function AppShell({ children }: { children: React.ReactNode }) {
@@ -80,7 +90,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     isSuperAdmin,
     isSuspended,
     userRoles,
-    can,
     canAny,
     branding,
     notifications,
@@ -99,13 +108,20 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     isOnline,
     quotaLimited,
     clearQuotaLimited,
+    pushPermission,
+    enablePushNotifications,
   } = useApp();
 
   const [moreSheetOpen, setMoreSheetOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [notifOpen, setNotifOpen] = useState(false);
+  const [pushBannerDismissed, setPushBannerDismissed] = useState(() => {
+    if (typeof window === 'undefined') return false;
+    return window.sessionStorage.getItem('umurundi_push_prompt_dismissed') === 'true';
+  });
 
   const visibleItems = NAV_ITEMS.filter((item) => {
+    if (!user && item.authOnly) return false;
     if (!item.requiredAnyPerm) return true;
     if (isSuperAdmin) return true;
     return canAny(item.requiredAnyPerm);
@@ -118,11 +134,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     window.scrollTo({ top: 0, behavior: 'instant' });
   };
 
+  const canCompose = isAdmin;
+
   const mobileOpenCreate = () => {
-    if (!user) {
-      openAuthModal('register');
-      return;
-    }
+    if (!user || !canCompose) return;
     openComposer();
   };
 
@@ -238,7 +253,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                         ? 'Super Administrator'
                         : isAdmin
                           ? 'Administrator'
-                          : (userRoles[0] || 'visitor').replace(/_/g, ' ')}
+                          : (userRoles[0] || 'user').replace(/_/g, ' ')}
                   </p>
                 </div>
               )}
@@ -344,7 +359,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               >
                 {t('nav.signIn')}
               </button>
-            ) : can('posts.create') ? (
+            ) : canCompose ? (
               <button
                 type="button"
                 onClick={() => openComposer()}
@@ -377,6 +392,40 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               </button>
             </div>
           )}
+          {user && pushPermission === 'default' && !pushBannerDismissed && (
+            <div className="mb-4 p-3 sm:px-4 rounded-xl border border-[#25D366]/35 bg-[#111B21] text-white flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <Bell className="w-4 h-4 text-[#25D366] shrink-0" />
+                <span className="leading-snug">
+                  {language === 'fr'
+                    ? 'Autorisez les notifications externes du navigateur pour recevoir les messages et annonces même hors de l’onglet.'
+                    : language === 'rn'
+                      ? 'Emera amakuru yo hanze ya navigateur kugira uronke ubutumwa n’amatangazo.'
+                      : 'Allow external browser notifications to receive messages and announcements even when away from this tab.'}
+                </span>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => void enablePushNotifications()}
+                  className="px-3 py-1.5 rounded-lg bg-[#25D366] hover:bg-[#1FB858] text-[#081C15] font-bold transition-colors whitespace-nowrap"
+                >
+                  {language === 'fr' ? 'Autoriser' : language === 'rn' ? 'Emera' : 'Allow'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPushBannerDismissed(true);
+                    window.sessionStorage.setItem('umurundi_push_prompt_dismissed', 'true');
+                  }}
+                  aria-label="Dismiss notification prompt"
+                  className="p-1.5 rounded-lg text-neutral-400 hover:text-white hover:bg-white/10"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
           {isSuspended && (
             <div className="mb-5 p-4 rounded-xl border border-[#C92335]/50 bg-[#C92335]/10 text-sm text-[#C92335] dark:text-[#F06C7A]">
               Your account is currently suspended. Protected actions and internal modules are disabled. Contact administration for review.
@@ -394,7 +443,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </footer>
       </div>
 
-      {/* Fixed Mobile Bottom Navigation: Home, Explore, Create (+), Notifications, Profile */}
+      {/* Fixed Mobile Bottom Navigation: tailored for Visitors vs Authenticated Users */}
       <nav
         aria-label="Mobile navigation"
         className="lg:hidden fixed bottom-0 left-0 right-0 z-40 h-16 pb-safe border-t border-neutral-200 dark:border-[#222427] bg-white/95 dark:bg-[#0D0E0F]/95 backdrop-blur-md grid grid-cols-5 items-center print:hidden"
@@ -407,7 +456,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           }`}
         >
           <Home className="w-5 h-5" />
-          <span className="text-[10px] font-medium leading-none">Home</span>
+          <span className="text-[10px] font-medium leading-none">
+            {language === 'fr' ? 'Accueil' : 'Home'}
+          </span>
         </button>
 
         <button
@@ -418,52 +469,110 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           }`}
         >
           <Compass className="w-5 h-5" />
-          <span className="text-[10px] font-medium leading-none">Explore</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={mobileOpenCreate}
-          aria-label="Create post"
-          className="flex flex-col items-center justify-center"
-        >
-          <span className="w-10 h-10 rounded-full bg-[#C92335] text-white flex items-center justify-center shadow-sm">
-            <Plus className="w-5 h-5" />
+          <span className="text-[10px] font-medium leading-none">
+            {language === 'fr' ? 'Explorer' : 'Explore'}
           </span>
         </button>
 
-        <button
-          type="button"
-          onClick={() => {
-            if (!user) {
-              openAuthModal('signin');
-              return;
-            }
-            setNotifOpen(true);
-          }}
-          className="relative min-h-[44px] flex flex-col items-center justify-center gap-0.5 text-neutral-500 dark:text-neutral-400"
-        >
-          <span className="relative">
-            <Bell className="w-5 h-5" />
-            {unreadCount > 0 && (
-              <span className="absolute -top-1 -right-2 font-mono text-[9px] font-bold leading-none bg-[#C92335] text-white rounded-full px-1 py-0.5 tabular-nums">
-                {unreadCount > 9 ? '9+' : unreadCount}
-              </span>
+        {user ? (
+          <>
+            {canCompose ? (
+              <button
+                type="button"
+                onClick={mobileOpenCreate}
+                aria-label="Create post"
+                className="flex flex-col items-center justify-center"
+              >
+                <span className="w-10 h-10 rounded-full bg-[#C92335] text-white flex items-center justify-center shadow-sm">
+                  <Plus className="w-5 h-5" />
+                </span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => handleNavigate('gallery')}
+                className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 transition-colors ${
+                  activeView === 'gallery' ? 'text-[#C92335]' : 'text-neutral-500 dark:text-neutral-400'
+                }`}
+              >
+                <Images className="w-5 h-5" />
+                <span className="text-[10px] font-medium leading-none">
+                  {language === 'fr' ? 'Galerie' : 'Gallery'}
+                </span>
+              </button>
             )}
-          </span>
-          <span className="text-[10px] font-medium leading-none">Alerts</span>
-        </button>
 
-        <button
-          type="button"
-          onClick={() => handleNavigate('profile')}
-          className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 transition-colors ${
-            activeView === 'profile' ? 'text-[#C92335]' : 'text-neutral-500 dark:text-neutral-400'
-          }`}
-        >
-          <UserCircle className="w-5 h-5" />
-          <span className="text-[10px] font-medium leading-none">Profile</span>
-        </button>
+            <button
+              type="button"
+              onClick={() => setNotifOpen(true)}
+              className="relative min-h-[44px] flex flex-col items-center justify-center gap-0.5 text-neutral-500 dark:text-neutral-400"
+            >
+              <span className="relative">
+                <Bell className="w-5 h-5" />
+                {unreadCount > 0 && (
+                  <span className="absolute -top-1 -right-2 font-mono text-[9px] font-bold leading-none bg-[#C92335] text-white rounded-full px-1 py-0.5 tabular-nums">
+                    {unreadCount > 9 ? '9+' : unreadCount}
+                  </span>
+                )}
+              </span>
+              <span className="text-[10px] font-medium leading-none">
+                {language === 'fr' ? 'Alertes' : 'Alerts'}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => handleNavigate('profile')}
+              className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 transition-colors ${
+                activeView === 'profile' ? 'text-[#C92335]' : 'text-neutral-500 dark:text-neutral-400'
+              }`}
+            >
+              <UserCircle className="w-5 h-5" />
+              <span className="text-[10px] font-medium leading-none">
+                {language === 'fr' ? 'Profil' : 'Profile'}
+              </span>
+            </button>
+          </>
+        ) : (
+          <>
+            <button
+              type="button"
+              onClick={() => handleNavigate('artists')}
+              className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 transition-colors ${
+                activeView === 'artists' ? 'text-[#C92335]' : 'text-neutral-500 dark:text-neutral-400'
+              }`}
+            >
+              <Mic2 className="w-5 h-5" />
+              <span className="text-[10px] font-medium leading-none">
+                {language === 'fr' ? 'Artistes' : 'Artists'}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => handleNavigate('support')}
+              className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 transition-colors ${
+                activeView === 'support' ? 'text-[#C92335]' : 'text-neutral-500 dark:text-neutral-400'
+              }`}
+            >
+              <Heart className="w-5 h-5" />
+              <span className="text-[10px] font-medium leading-none">
+                {language === 'fr' ? 'Soutenir' : 'Support'}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => openAuthModal('signin')}
+              className="min-h-[44px] flex flex-col items-center justify-center gap-0.5 text-[#168447] dark:text-[#44B878]"
+            >
+              <LogIn className="w-5 h-5" />
+              <span className="text-[10px] font-medium leading-none">
+                {language === 'fr' ? 'Connexion' : 'Sign In'}
+              </span>
+            </button>
+          </>
+        )}
       </nav>
 
       {/* Mobile More Bottom Sheet */}

@@ -63,6 +63,75 @@ export function clearAppCache(): number {
   return removed;
 }
 
+export type CachedEntityType = 'posts' | 'events' | 'announcements' | 'projects';
+
+export function removeItemFromLocalCaches(
+  entity: CachedEntityType,
+  idOrIds: string | string[]
+): void {
+  if (typeof window === 'undefined') return;
+  const ids = new Set(Array.isArray(idOrIds) ? idOrIds : [idOrIds]);
+  if (ids.size === 0) return;
+
+  const pruneArrayKey = (key: string) => {
+    try {
+      const raw = window.localStorage.getItem(CACHE_PREFIX + key);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as CacheEnvelope<Array<{ id?: string }>>;
+      if (!parsed || !Array.isArray(parsed.data)) return;
+      const next = parsed.data.filter((item) => !item?.id || !ids.has(item.id));
+      if (next.length !== parsed.data.length) {
+        window.localStorage.setItem(
+          CACHE_PREFIX + key,
+          JSON.stringify({ ts: parsed.ts, data: next })
+        );
+      }
+    } catch {
+      // ignore malformed cache
+    }
+  };
+
+  const pruneDashboardKey = (key: string) => {
+    try {
+      const raw = window.localStorage.getItem(CACHE_PREFIX + key);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as CacheEnvelope<Record<string, unknown>>;
+      if (!parsed || !parsed.data || typeof parsed.data !== 'object') return;
+      const list = parsed.data[entity];
+      if (!Array.isArray(list)) return;
+      const next = list.filter((item) => {
+        const rec = item as { id?: string } | null;
+        return !rec?.id || !ids.has(rec.id);
+      });
+      if (next.length !== list.length) {
+        const updatedData: Record<string, unknown> = { ...parsed.data, [entity]: next };
+        if (entity === 'projects') {
+          updatedData.projectsCount = next.length;
+        }
+        window.localStorage.setItem(
+          CACHE_PREFIX + key,
+          JSON.stringify({ ts: parsed.ts, data: updatedData })
+        );
+      }
+    } catch {
+      // ignore malformed cache
+    }
+  };
+
+  pruneDashboardKey('dashboard_public');
+  pruneDashboardKey('dashboard_user');
+  pruneDashboardKey('dashboard_admin');
+
+  if (entity === 'posts') {
+    pruneArrayKey('community_posts_v1');
+    pruneArrayKey('music_posts_v1');
+  } else if (entity === 'events') {
+    pruneArrayKey('events_v1');
+  } else if (entity === 'projects') {
+    pruneArrayKey('projects_v1');
+  }
+}
+
 export function getCachedLikedIds(uid: string): Set<string> {
   if (typeof window === 'undefined' || !uid) return new Set();
   try {
@@ -103,17 +172,43 @@ export function isQuotaExceededError(error: unknown): boolean {
   );
 }
 
+const QUOTA_KEY = 'umurundi_quota_until_v1';
+
+function readStoredQuotaUntil(): number {
+  if (typeof window === 'undefined') return 0;
+  try {
+    const val = Number(window.localStorage.getItem(QUOTA_KEY) || 0);
+    return Number.isFinite(val) ? val : 0;
+  } catch {
+    return 0;
+  }
+}
+
 type QuotaListener = (limited: boolean) => void;
 const quotaListeners = new Set<QuotaListener>();
-let quotaLimitedUntil = 0;
+let quotaLimitedUntil = readStoredQuotaUntil();
 
-export function markQuotaExceeded(cooldownMs = 5 * 60 * 1000): void {
+export function markQuotaExceeded(cooldownMs = 10 * 60 * 1000): void {
   quotaLimitedUntil = Date.now() + cooldownMs;
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(QUOTA_KEY, String(quotaLimitedUntil));
+    } catch {
+      // Ignore storage errors
+    }
+  }
   for (const cb of quotaListeners) cb(true);
 }
 
 export function clearQuotaExceeded(): void {
   quotaLimitedUntil = 0;
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.removeItem(QUOTA_KEY);
+    } catch {
+      // Ignore storage errors
+    }
+  }
   for (const cb of quotaListeners) cb(false);
 }
 

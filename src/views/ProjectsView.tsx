@@ -19,12 +19,21 @@ import { formatRelativeDate } from '../components/social/textFormat';
 import { useApp } from '../context/AppContext';
 import { BRAND_ASSETS, formatFbu } from '../lib/assets';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
+import {
+  isQuotaExceededError,
+  isQuotaExceededRecently,
+  markQuotaExceeded,
+  readCache,
+  readCacheStale,
+  writeCache,
+} from '../lib/readCache';
+import { notifyLocalRecordDeleted } from '../lib/sqliteDb';
 import { DEPARTMENTS, type PostItem, type ProjectItem } from '../lib/types';
 
 export function ProjectsView({ initialMode = 'project' }: { initialMode?: 'project' | 'music' }) {
-  const { user, profile, isAdmin, can, toast, openAuthModal, openComposer, setActiveView } = useApp();
-  const [projects, setProjects] = useState<ProjectItem[]>([]);
-  const [musicPosts, setMusicPosts] = useState<PostItem[]>([]);
+  const { user, profile, isAdmin, toast, openAuthModal, openComposer, setActiveView } = useApp();
+  const [projects, setProjects] = useState<ProjectItem[]>(() => readCacheStale<ProjectItem[]>('projects_v1') || []);
+  const [musicPosts, setMusicPosts] = useState<PostItem[]>(() => readCacheStale<PostItem[]>('music_posts_v1') || []);
   const [mode, setMode] = useState<'all' | 'project' | 'music'>(initialMode === 'music' ? 'music' : 'all');
   const [loading, setLoading] = useState(true);
 
@@ -37,8 +46,20 @@ export function ProjectsView({ initialMode = 'project' }: { initialMode?: 'proje
   const [deadline, setDeadline] = useState('2027-03-30');
   const [description, setDescription] = useState('');
 
-  const loadProjects = async () => {
+  const loadProjects = async (force = false) => {
     if (!user) {
+      setLoading(false);
+      return;
+    }
+    if (!force) {
+      const fresh = readCache<ProjectItem[]>('projects_v1', 5 * 60 * 1000);
+      if (fresh) {
+        setProjects(fresh);
+        setLoading(false);
+        return;
+      }
+    }
+    if (isQuotaExceededRecently()) {
       setLoading(false);
       return;
     }
@@ -47,11 +68,12 @@ export function ProjectsView({ initialMode = 'project' }: { initialMode?: 'proje
       const snap = await getDocs(
         query(collection(db, 'projects'), orderBy('createdAt', 'desc'), limit(40))
       );
-      setProjects(
-        snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<ProjectItem, 'id'>) }))
-      );
+      const list = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<ProjectItem, 'id'>) }));
+      setProjects(list);
+      writeCache('projects_v1', list);
     } catch (error) {
-      handleFirestoreError(error, OperationType.LIST, 'projects');
+      if (isQuotaExceededError(error)) markQuotaExceeded();
+      else handleFirestoreError(error, OperationType.LIST, 'projects');
     } finally {
       setLoading(false);
     }
@@ -67,23 +89,33 @@ export function ProjectsView({ initialMode = 'project' }: { initialMode?: 'proje
 
   useEffect(() => {
     if (mode !== 'music') return;
+    const fresh = readCache<PostItem[]>('music_posts_v1', 5 * 60 * 1000);
+    if (fresh) {
+      setMusicPosts(fresh);
+      return;
+    }
+    if (isQuotaExceededRecently()) return;
     void getDocs(
       query(
         collection(db, 'posts'),
         where('category', '==', 'Music'),
         where('visibility', '==', 'public'),
-        limit(8)
+        limit(12)
       )
     )
       .then((snap) => {
-        setMusicPosts(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<PostItem, 'id'>) })));
+        const list = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<PostItem, 'id'>) }));
+        setMusicPosts(list);
+        writeCache('music_posts_v1', list);
       })
-      .catch(() => {});
+      .catch((err) => {
+        if (isQuotaExceededError(err)) markQuotaExceeded();
+      });
   }, [mode]);
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!user) return;
+    if (!user || !isAdmin) return;
     try {
       await addDoc(collection(db, 'projects'), {
         title: title.trim().slice(0, 140),
@@ -112,6 +144,7 @@ export function ProjectsView({ initialMode = 'project' }: { initialMode?: 'proje
   };
 
   const handleProgress = async (p: ProjectItem, progress: number) => {
+    if (!isAdmin) return;
     const nextStatus = progress >= 100 ? 'completed' : p.status === 'completed' ? 'in_progress' : p.status;
     try {
       await updateDoc(doc(db, 'projects', p.id), {
@@ -126,14 +159,86 @@ export function ProjectsView({ initialMode = 'project' }: { initialMode?: 'proje
   };
 
   const handleDelete = async (id: string) => {
+    if (!isAdmin) return;
     try {
       await deleteDoc(doc(db, 'projects', id));
+      void notifyLocalRecordDeleted('projects', id);
       toast('Project deleted', 'info');
       await loadProjects();
     } catch (error) {
       handleFirestoreError(error, OperationType.DELETE, `projects/${id}`);
     }
   };
+
+  // Visitors on Music Production Studio get a sleek view-only showcase instead of a hard lock wall
+  if (!user && mode === 'music') {
+    return (
+      <div className="space-y-6">
+        <section className="relative rounded-2xl overflow-hidden min-h-[220px] flex items-end border border-neutral-200 dark:border-[#222427] bg-neutral-900">
+          <MediaImage
+            src={BRAND_ASSETS.musicStudio}
+            alt=""
+            className="absolute inset-0 w-full h-full object-cover"
+          />
+          <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/45 to-transparent" />
+          <div className="relative z-10 p-6 sm:p-8 text-white space-y-1.5">
+            <h1 className="font-display text-2xl sm:text-3xl font-bold flex items-center gap-2">
+              <Music className="w-6 h-6 text-[#C92335]" />
+              Music Production Studio
+            </h1>
+            <p className="text-xs sm:text-sm text-neutral-200 max-w-2xl">
+              Explore recording releases, acoustic sessions, and youth collective productions from Umurundi Art Team.
+            </p>
+          </div>
+        </section>
+
+        {musicPosts.length > 0 ? (
+          <section className="space-y-3">
+            <div className="flex items-center justify-between">
+              <h2 className="font-display text-lg font-bold">Published Studio Releases & Updates</h2>
+              <button
+                type="button"
+                onClick={() => setActiveView('community')}
+                className="text-xs font-medium text-[#168447] hover:underline"
+              >
+                Open Community Feed
+              </button>
+            </div>
+            <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
+              {musicPosts.map((mp) => (
+                <button
+                  key={mp.id}
+                  type="button"
+                  onClick={() => setActiveView('community')}
+                  className="text-left rounded-xl overflow-hidden bg-white dark:bg-[#121314] border border-neutral-200 dark:border-[#222427] hover:border-[#168447] transition-colors flex flex-col"
+                >
+                  {mp.imageUrl && (
+                    <div className="aspect-[16/10] bg-neutral-900 overflow-hidden">
+                      <MediaImage src={mp.imageUrl} alt="" className="w-full h-full object-cover" />
+                    </div>
+                  )}
+                  <div className="p-4 space-y-1.5 flex-1">
+                    <p className="text-[11px] text-neutral-500">
+                      {mp.authorName} · {formatRelativeDate(mp.createdAt)}
+                    </p>
+                    <p className="text-xs text-neutral-800 dark:text-neutral-200 line-clamp-3 leading-relaxed">
+                      {mp.content}
+                    </p>
+                  </div>
+                </button>
+              ))}
+            </div>
+          </section>
+        ) : (
+          <div className="py-12 text-center bg-white dark:bg-[#121314] border border-neutral-200 dark:border-[#222427] rounded-2xl space-y-2">
+            <Music className="w-7 h-7 mx-auto text-neutral-400" />
+            <p className="text-sm font-medium">No public studio updates published yet.</p>
+            <p className="text-xs text-neutral-500">Sign in to view full production schedules and tracks.</p>
+          </div>
+        )}
+      </div>
+    );
+  }
 
   if (!user) {
     return (
@@ -160,35 +265,37 @@ export function ProjectsView({ initialMode = 'project' }: { initialMode?: 'proje
             {mode === 'music' ? 'Music Production Studio' : 'Projects & Music Production'}
           </h1>
           <p className="text-sm text-neutral-500 dark:text-neutral-400">
-            Track recording releases, creative productions, leaders, deadlines, and FBu budgets.
+            View recording releases, creative productions, leaders, deadlines, and FBu budgets.
           </p>
         </div>
-        <div className="flex items-center gap-2 shrink-0">
-          {mode === 'music' && can('posts.create') && (
+        {isAdmin && (
+          <div className="flex items-center gap-2 shrink-0">
+            {mode === 'music' && (
+              <button
+                type="button"
+                onClick={() => openComposer({ defaultPostType: 'audio', defaultCategory: 'Music' })}
+                className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 rounded-lg text-sm font-medium border border-neutral-300 dark:border-neutral-700 whitespace-nowrap"
+              >
+                <Music className="w-4 h-4 text-[#168447]" />
+                Share Release
+              </button>
+            )}
             <button
               type="button"
-              onClick={() => openComposer({ defaultPostType: 'audio', defaultCategory: 'Music' })}
-              className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 rounded-lg text-sm font-medium border border-neutral-300 dark:border-neutral-700 whitespace-nowrap"
+              onClick={() => {
+                setCategory(mode === 'music' ? 'music' : 'project');
+                setCreateOpen(true);
+              }}
+              className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg text-sm font-medium bg-[#C92335] hover:bg-[#B51F2C] text-white whitespace-nowrap shrink-0"
             >
-              <Music className="w-4 h-4 text-[#168447]" />
-              Share Release
+              <Plus className="w-4 h-4" />
+              New Project
             </button>
-          )}
-          <button
-            type="button"
-            onClick={() => {
-              setCategory(mode === 'music' ? 'music' : 'project');
-              setCreateOpen(true);
-            }}
-            className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg text-sm font-medium bg-[#C92335] hover:bg-[#B51F2C] text-white whitespace-nowrap shrink-0"
-          >
-            <Plus className="w-4 h-4" />
-            New Project
-          </button>
-        </div>
+          </div>
+        )}
       </div>
 
-      <div className="flex items-center gap-1.5">
+      <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-1">
         {([
           { id: 'all', label: 'All Projects' },
           { id: 'project', label: 'Club Projects' },
@@ -198,7 +305,7 @@ export function ProjectsView({ initialMode = 'project' }: { initialMode?: 'proje
             key={t.id}
             type="button"
             onClick={() => setMode(t.id)}
-            className={`px-3.5 py-2 rounded-lg text-xs font-medium whitespace-nowrap transition-colors ${
+            className={`px-3.5 py-2 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
               mode === t.id
                 ? 'bg-neutral-900 dark:bg-white text-white dark:text-neutral-900'
                 : 'bg-white dark:bg-[#121314] border border-neutral-200 dark:border-[#222427] text-neutral-600 dark:text-neutral-300'
@@ -220,7 +327,7 @@ export function ProjectsView({ initialMode = 'project' }: { initialMode?: 'proje
           {filtered.map((p) => (
             <article key={p.id} className="bg-white dark:bg-[#121314] border border-neutral-200 dark:border-[#222427] rounded-xl overflow-hidden flex flex-col">
               <div className="h-44 relative bg-neutral-900">
-                <MediaImage src={p.coverUrl || BRAND_ASSETS.musicStudio} alt={p.title} className="w-full h-full object-cover" />
+                <MediaImage src={p.coverUrl || BRAND_ASSETS.musicStudio} alt="" className="w-full h-full object-cover" />
                 <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-transparent to-transparent" />
                 <p className="absolute bottom-3 left-4 text-xs font-medium text-white flex items-center gap-1.5">
                   {p.category === 'music' && <Music className="w-3.5 h-3.5" />}
@@ -255,7 +362,7 @@ export function ProjectsView({ initialMode = 'project' }: { initialMode?: 'proje
                       style={{ width: `${p.progress}%` }}
                     />
                   </div>
-                  {(p.createdBy === user.uid || isAdmin) && (
+                  {isAdmin && (
                     <input
                       type="range"
                       min={0}
@@ -309,30 +416,32 @@ export function ProjectsView({ initialMode = 'project' }: { initialMode?: 'proje
         </section>
       )}
 
-      <Modal open={createOpen} onClose={() => setCreateOpen(false)} title="Create Project or Track">
-        <form onSubmit={(e) => void handleCreate(e)} className="space-y-4">
-          <input type="text" required value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Project or song title" className="w-full rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-[#191B1E] px-3 py-2.5 text-sm" />
-          <div className="grid grid-cols-2 gap-3">
-            <select value={category} onChange={(e) => setCategory(e.target.value as 'project' | 'music')} className="rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-[#191B1E] px-3 py-2 text-sm">
-              <option value="project">Club Project</option>
-              <option value="music">Music Production</option>
-            </select>
-            <select value={department} onChange={(e) => setDepartment(e.target.value)} className="rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-[#191B1E] px-3 py-2 text-sm">
-              {DEPARTMENTS.map((d) => <option key={d} value={d}>{d}</option>)}
-            </select>
-          </div>
-          <div className="grid grid-cols-2 gap-3">
-            <input type="text" value={artistName} onChange={(e) => setArtistName(e.target.value)} placeholder="Featured artist / unit" className="rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-[#191B1E] px-3 py-2 text-sm" />
-            <input type="number" min={0} value={budgetFbu} onChange={(e) => setBudgetFbu(e.target.value)} placeholder="Budget (FBu)" className="rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-[#191B1E] px-3 py-2 text-sm font-mono" />
-          </div>
-          <input type="date" value={deadline} onChange={(e) => setDeadline(e.target.value)} className="w-full rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-[#191B1E] px-3 py-2 text-sm" />
-          <textarea rows={3} value={description} onChange={(e) => setDescription(e.target.value)} placeholder="Goals, milestones, recording specs..." className="w-full rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-[#191B1E] p-3 text-sm" />
-          <div className="flex justify-end gap-2">
-            <button type="button" onClick={() => setCreateOpen(false)} className="px-4 py-2 text-sm rounded-lg border border-neutral-300 dark:border-neutral-700">Cancel</button>
-            <button type="submit" className="px-5 py-2 text-sm font-medium rounded-lg bg-[#C92335] text-white">Create</button>
-          </div>
-        </form>
-      </Modal>
+      {isAdmin && (
+        <Modal open={createOpen} onClose={() => setCreateOpen(false)} title="Create Project or Track">
+          <form onSubmit={(e) => void handleCreate(e)} className="space-y-4">
+            <input type="text" required value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Project or song title" className="w-full rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-[#191B1E] px-3 py-2.5 text-sm" />
+            <div className="grid grid-cols-2 gap-3">
+              <select value={category} onChange={(e) => setCategory(e.target.value as 'project' | 'music')} className="rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-[#191B1E] px-3 py-2 text-sm">
+                <option value="project">Club Project</option>
+                <option value="music">Music Production</option>
+              </select>
+              <select value={department} onChange={(e) => setDepartment(e.target.value)} className="rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-[#191B1E] px-3 py-2 text-sm">
+                {DEPARTMENTS.map((d) => <option key={d} value={d}>{d}</option>)}
+              </select>
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <input type="text" value={artistName} onChange={(e) => setArtistName(e.target.value)} placeholder="Featured artist / unit" className="rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-[#191B1E] px-3 py-2 text-sm" />
+              <input type="number" min={0} value={budgetFbu} onChange={(e) => setBudgetFbu(e.target.value)} placeholder="Budget (FBu)" className="rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-[#191B1E] px-3 py-2 text-sm font-mono" />
+            </div>
+            <input type="date" value={deadline} onChange={(e) => setDeadline(e.target.value)} className="w-full rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-[#191B1E] px-3 py-2 text-sm" />
+            <textarea rows={3} value={description} onChange={(e) => setDescription(e.target.value)} placeholder="Goals, milestones, recording specs..." className="w-full rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-[#191B1E] p-3 text-sm" />
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setCreateOpen(false)} className="px-4 py-2 text-sm rounded-lg border border-neutral-300 dark:border-neutral-700">Cancel</button>
+              <button type="submit" className="px-5 py-2 text-sm font-medium rounded-lg bg-[#C92335] text-white">Create</button>
+            </div>
+          </form>
+        </Modal>
+      )}
     </div>
   );
 }

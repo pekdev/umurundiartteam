@@ -43,6 +43,7 @@ import {
   setCachedLikedIds,
   writeCache,
 } from '../lib/readCache';
+import { notifyLocalRecordDeleted } from '../lib/sqliteDb';
 import type { AnnouncementItem, EventItem, MemberPublic, PostItem } from '../lib/types';
 
 type FeedFilter =
@@ -76,7 +77,7 @@ export function CommunityView() {
   const {
     user,
     profile,
-    can,
+    isAdmin,
     branding,
     language,
     toast,
@@ -89,7 +90,7 @@ export function CommunityView() {
   const isFr = language === 'fr';
   const [cleaningDups, setCleaningDups] = useState(false);
 
-  const canCreatePost = can('posts.create');
+  const canCreatePost = isAdmin;
 
   const [publicPosts, setPublicPosts] = useState<PostItem[]>(() =>
     readCacheStale<PostItem[]>('community_posts_v1') || []
@@ -251,13 +252,16 @@ export function CommunityView() {
       setBookmarkedIds(new Set());
       return;
     }
-    const q = query(collection(db, 'bookmarks'), where('userUid', '==', user.uid), limit(100));
+    if (isQuotaExceededRecently()) return;
+    const q = query(collection(db, 'bookmarks'), where('userUid', '==', user.uid), limit(60));
     const unsub = onSnapshot(
       q,
       (snap) => {
         setBookmarkedIds(new Set(snap.docs.map((d) => String(d.data().postId || ''))));
       },
-      () => {}
+      (err) => {
+        if (isQuotaExceededError(err)) markQuotaExceeded();
+      }
     );
     return unsub;
   }, [user]);
@@ -271,14 +275,13 @@ export function CommunityView() {
     const sorted = Array.from(map.values()).sort(
       (a, b) => (b.createdAt?.toMillis?.() || 0) - (a.createdAt?.toMillis?.() || 0)
     );
-    const canMod = can('posts.moderate') || can('posts.delete_any');
     const seenContent = new Set<string>();
     const unique: PostItem[] = [];
     const dups: PostItem[] = [];
     for (const p of sorted) {
       const key = `${p.authorUid}::${p.category}::${(p.content || '').trim().toLowerCase()}`;
       if (seenContent.has(key)) {
-        if ((user && p.authorUid === user.uid) || canMod) {
+        if (isAdmin) {
           dups.push(p);
         }
       } else {
@@ -287,7 +290,7 @@ export function CommunityView() {
       }
     }
     return { allPosts: unique, duplicatePostsToClean: dups };
-  }, [publicPosts, privatePosts, user, can]);
+  }, [publicPosts, privatePosts, isAdmin]);
 
   const handleCleanFeedDuplicates = async () => {
     if (duplicatePostsToClean.length === 0 || cleaningDups) return;
@@ -304,6 +307,7 @@ export function CommunityView() {
       }
     }
     if (deletedIds.size > 0) {
+      void notifyLocalRecordDeleted('posts', Array.from(deletedIds));
       setPublicPosts((prev) => prev.filter((x) => !deletedIds.has(x.id)));
       setPrivatePosts((prev) => prev.filter((x) => !deletedIds.has(x.id)));
       toast(
@@ -501,50 +505,32 @@ export function CommunityView() {
     <div className="grid xl:grid-cols-12 gap-6">
       {/* Center Column: Composer Trigger + Filters + Unified News Feed */}
       <div className="xl:col-span-8 space-y-5 min-w-0">
-        {/* Inline "Create Post" Card */}
-        <div className="bg-white dark:bg-[#121314] border border-neutral-200 dark:border-[#222427] rounded-2xl p-3.5 sm:p-4 space-y-3">
-          <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
-            <MediaImage
-              src={profile?.photoUrl || branding.logoUrl || BRAND_ASSETS.logo}
-              alt={profile?.displayName || 'User'}
-              className="w-9 h-9 sm:w-10 sm:h-10 rounded-full object-cover border border-neutral-200 dark:border-neutral-800 shrink-0"
-            />
-            <button
-              type="button"
-              onClick={() => {
-                if (!user) {
-                  openAuthModal('register');
-                  return;
-                }
-                if (!canCreatePost) {
-                  toast('Membership approval is required to publish', 'info');
-                  return;
-                }
-                openComposer();
-              }}
-              className="flex-1 min-w-0 text-left px-3.5 sm:px-4 py-2.5 rounded-full bg-neutral-100 dark:bg-[#191B1E] hover:bg-neutral-200/70 dark:hover:bg-[#22252A] text-xs sm:text-sm text-neutral-500 transition-colors truncate"
-            >
-              {user
-                ? `What are you creating, ${(profile?.displayName || user.displayName || 'artist').split(' ')[0]}?`
-                : 'Share updates, poems & performances...'}
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                if (!user) {
-                  openAuthModal('register');
-                  return;
-                }
-                openComposer();
-              }}
-              aria-label="Create Post"
-              className="inline-flex items-center justify-center gap-1.5 px-3 sm:px-4 py-2.5 rounded-xl text-xs font-semibold bg-[#C92335] hover:bg-[#B51F2C] text-white whitespace-nowrap shrink-0"
-            >
-              <Plus className="w-4 h-4 shrink-0" />
-              <span className="hidden sm:inline">Create Post</span>
-            </button>
-          </div>
-          {user && canCreatePost && (
+        {/* Inline "Create Post" Card — Admin Only */}
+        {canCreatePost && (
+          <div className="bg-white dark:bg-[#121314] border border-neutral-200 dark:border-[#222427] rounded-2xl p-3.5 sm:p-4 space-y-3">
+            <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
+              <MediaImage
+                src={profile?.photoUrl || branding.logoUrl || BRAND_ASSETS.logo}
+                alt={profile?.displayName || 'User'}
+                className="w-9 h-9 sm:w-10 sm:h-10 rounded-full object-cover border border-neutral-200 dark:border-neutral-800 shrink-0"
+              />
+              <button
+                type="button"
+                onClick={() => openComposer()}
+                className="flex-1 min-w-0 text-left px-3.5 sm:px-4 py-2.5 rounded-full bg-neutral-100 dark:bg-[#191B1E] hover:bg-neutral-200/70 dark:hover:bg-[#22252A] text-xs sm:text-sm text-neutral-500 transition-colors truncate"
+              >
+                {`Share an official update, ${(profile?.displayName || user?.displayName || 'admin').split(' ')[0]}...`}
+              </button>
+              <button
+                type="button"
+                onClick={() => openComposer()}
+                aria-label="Create Post"
+                className="inline-flex items-center justify-center gap-1.5 px-3 sm:px-4 py-2.5 rounded-xl text-xs font-semibold bg-[#C92335] hover:bg-[#B51F2C] text-white whitespace-nowrap shrink-0"
+              >
+                <Plus className="w-4 h-4 shrink-0" />
+                <span className="hidden sm:inline">Create Post</span>
+              </button>
+            </div>
             <div className="flex items-center gap-1.5 sm:gap-2 pt-2 border-t border-neutral-100 dark:border-[#1E2125] overflow-x-auto no-scrollbar">
               <button
                 type="button"
@@ -581,11 +567,11 @@ export function CommunityView() {
                 Announcement
               </button>
             </div>
-          )}
-        </div>
+          </div>
+        )}
 
-        {/* Saved Drafts Resume Bar */}
-        {drafts.length > 0 && user && (
+        {/* Saved Drafts Resume Bar — Admin Only */}
+        {canCreatePost && drafts.length > 0 && user && (
           <div className="bg-amber-50 dark:bg-amber-950/20 border border-amber-200 dark:border-amber-900/40 rounded-xl p-3.5 space-y-2">
             <p className="text-xs font-semibold text-amber-800 dark:text-amber-300">
               Saved Drafts ({drafts.length})

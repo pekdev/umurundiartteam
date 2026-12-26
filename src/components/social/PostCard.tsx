@@ -15,6 +15,7 @@ import {
 import { useApp } from '../../context/AppContext';
 import { BRAND_ASSETS } from '../../lib/assets';
 import { db } from '../../lib/firebase';
+import { notifyLocalRecordDeleted } from '../../lib/sqliteDb';
 import type { MemberPublic, PostItem } from '../../lib/types';
 import { MediaImage } from '../MediaImage';
 import { Modal } from '../Modal';
@@ -64,7 +65,7 @@ export function PostCard({
   onHashtagClick,
   onAuthorClick,
 }: PostCardProps) {
-  const { user, profile, can, language, toast } = useApp();
+  const { user, profile, can, language, toast, openAuthModal } = useApp();
   const commentLabel = language === 'fr' ? 'Commenter' : language === 'rn' ? 'Vuga' : 'Comment';
   const [commentsOpen, setCommentsOpen] = useState(false);
   const [reportOpen, setReportOpen] = useState(false);
@@ -94,6 +95,7 @@ export function PostCard({
   const handleDelete = async () => {
     try {
       await deleteDoc(doc(db, 'posts', post.id));
+      void notifyLocalRecordDeleted('posts', post.id);
       onDeleted?.(post.id);
       toast('Publication removed', 'info');
     } catch {
@@ -302,10 +304,21 @@ export function PostCard({
           >
             <Bookmark className={`w-4 h-4 ${bookmarked ? 'fill-[#C92335]' : ''}`} />
           </button>
-          {user && !isOwner && (
+          {!isOwner && (
             <button
               type="button"
-              onClick={() => setReportOpen(true)}
+              onClick={() => {
+                if (!user) {
+                  openAuthModal(
+                    'signin',
+                    language === 'fr'
+                      ? 'Connectez-vous pour signaler un contenu inapproprié à l’équipe de modération.'
+                      : 'Sign in to report inappropriate content to our moderation team.'
+                  );
+                  return;
+                }
+                setReportOpen(true);
+              }}
               title="Report inappropriate content"
               className="p-2 rounded-lg text-neutral-400 hover:text-amber-500 hover:bg-neutral-100 dark:hover:bg-[#191B1E] transition-colors"
             >

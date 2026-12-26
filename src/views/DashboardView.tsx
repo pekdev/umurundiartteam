@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   collection,
   getCountFromServer,
@@ -9,29 +9,22 @@ import {
   where,
 } from 'firebase/firestore';
 import {
+  ArrowRight,
   ArrowUpRight,
   CalendarDays,
   Compass,
-  FolderKanban,
   Heart,
+  MapPin,
   Megaphone,
-  Mic2,
   Plus,
-  Users,
+  ShieldCheck,
   Zap,
 } from 'lucide-react';
-import {
-  Bar,
-  BarChart,
-  CartesianGrid,
-  ResponsiveContainer,
-  Tooltip,
-  XAxis,
-  YAxis,
-} from 'recharts';
 import { useTranslation } from 'react-i18next';
+import { DashboardAnalytics } from '../components/DashboardAnalytics';
 import { MediaImage } from '../components/MediaImage';
 import { useApp } from '../context/AppContext';
+import { DEFAULT_SHOWCASE_ITEMS, setGalleryPresetFilter } from '../lib/aboutData';
 import { BRAND_ASSETS } from '../lib/assets';
 import { db } from '../lib/firebase';
 import {
@@ -42,12 +35,23 @@ import {
   readCacheStale,
   writeCache,
 } from '../lib/readCache';
+import { getRoleDisplayName, type DashboardPersona } from '../lib/rbac';
+import {
+  computeDashboardAnalyticsFallback,
+  getDashboardAnalyticsFromSqlite,
+  LOCAL_RECORD_DELETED_EVENT,
+  readDashboardSnapshotFromSqlite,
+  syncDashboardSnapshotToSqlite,
+  type DashboardAnalytics as AnalyticsData,
+} from '../lib/sqliteDb';
 import {
   DEPARTMENTS,
+  type AboutSettings,
   type AnnouncementItem,
   type EventItem,
   type MemberPublic,
   type PostItem,
+  type ProjectItem,
 } from '../lib/types';
 
 interface DashboardCachePayload {
@@ -55,73 +59,147 @@ interface DashboardCachePayload {
   events: EventItem[];
   posts: PostItem[];
   announcements: AnnouncementItem[];
+  projects?: ProjectItem[];
   projectsCount: number;
   partnersCount: number;
 }
 
 export function DashboardView() {
   const { t } = useTranslation();
-  const { user, profile, isAdmin, branding, setActiveView, openLightbox } = useApp();
+  const {
+    user,
+    profile,
+    roles,
+    userRoles,
+    isAdmin,
+    dashboardPersona,
+    branding,
+    language,
+    isOnline,
+    toast,
+    setActiveView,
+    openAuthModal,
+    openComposer,
+    openLightbox,
+  } = useApp();
+
+  const isFr = language === 'fr';
+  const isRn = language === 'rn';
+  const pick = (en: string, fr: string, rn: string) => (isFr ? fr : isRn ? rn : en);
+  const localeTag = isFr ? 'fr-FR' : isRn ? 'fr-BI' : 'en-US';
 
   const [loading, setLoading] = useState(true);
+  const [syncing, setSyncing] = useState(false);
   const [members, setMembers] = useState<MemberPublic[]>([]);
   const [events, setEvents] = useState<EventItem[]>([]);
   const [posts, setPosts] = useState<PostItem[]>([]);
   const [announcements, setAnnouncements] = useState<AnnouncementItem[]>([]);
+  const [projects, setProjects] = useState<ProjectItem[]>([]);
   const [projectsCount, setProjectsCount] = useState(0);
   const [partnersCount, setPartnersCount] = useState(0);
+  const [analytics, setAnalytics] = useState<AnalyticsData | null>(null);
 
-  useEffect(() => {
-    let active = true;
-    const cacheKey = `dashboard_${user ? (isAdmin ? 'admin' : 'user') : 'public'}`;
-    const fresh = readCache<DashboardCachePayload>(cacheKey, 5 * 60 * 1000);
-    const stale = fresh || readCacheStale<DashboardCachePayload>(cacheKey);
+  // Reuse cached About Us settings with zero extra Firestore reads
+  const cachedAbout = useMemo(
+    () => readCacheStale<Partial<AboutSettings>>('about_settings_v1'),
+    []
+  );
 
-    if (stale) {
-      setMembers(stale.members || []);
-      setEvents(stale.events || []);
-      setPosts(stale.posts || []);
-      setAnnouncements(stale.announcements || []);
-      setProjectsCount(stale.projectsCount || 0);
-      setPartnersCount(stale.partnersCount || 0);
-      setLoading(false);
-    }
+  const heroImageUrl = cachedAbout?.heroImageUrl || BRAND_ASSETS.heroStage;
+  const locationLabel = cachedAbout?.locationLabel || 'Ngozi, Burundi';
+  const showcaseItems = useMemo(() => {
+    const items = cachedAbout?.showcaseItems;
+    if (Array.isArray(items) && items.length >= 4) return items.slice(0, 4);
+    return DEFAULT_SHOWCASE_ITEMS;
+  }, [cachedAbout]);
 
-    // If cache is still fresh or database quota is temporarily exhausted, skip network reads
-    if (fresh || isQuotaExceededRecently()) {
-      setLoading(false);
-      return;
-    }
+  const currentScope: 'public' | 'user' | 'admin' = user
+    ? isAdmin
+      ? 'admin'
+      : 'user'
+    : 'public';
 
-    async function loadDashboard() {
-      if (!stale) setLoading(true);
+  const refreshAnalyticsFromLocal = useCallback(
+    async (
+      fallbackInput: {
+        members: MemberPublic[];
+        events: EventItem[];
+        posts: PostItem[];
+        projects: ProjectItem[];
+      },
+      syncedAt?: number | null
+    ) => {
+      const fromSqlite = await getDashboardAnalyticsFromSqlite(localeTag);
+      if (fromSqlite) {
+        setAnalytics(syncedAt ? { ...fromSqlite, lastSyncedAt: syncedAt } : fromSqlite);
+      } else {
+        const fb = computeDashboardAnalyticsFallback(fallbackInput, localeTag);
+        setAnalytics({ ...fb, lastSyncedAt: syncedAt ?? null });
+      }
+    },
+    [localeTag]
+  );
+
+  const syncFromFirebase = useCallback(
+    async (opts?: { manual?: boolean; isMounted?: () => boolean }) => {
+      const alive = () => (opts?.isMounted ? opts.isMounted() : true);
+      if (!isOnline) {
+        if (opts?.manual) {
+          toast(
+            pick(
+              'Offline mode — showing local SQLite data.',
+              'Hors ligne — affichage des données locales SQLite.',
+              'Nta murongo — amakuru abitswe muri SQLite.'
+            ),
+            'info'
+          );
+        }
+        return;
+      }
+      if (isQuotaExceededRecently()) {
+        if (opts?.manual) {
+          toast(
+            pick(
+              'Database quota reached — using local SQLite snapshot.',
+              'Quota atteint — utilisation de la copie locale SQLite.',
+              'Quota yaheze — dukoresha amakuru ya SQLite.'
+            ),
+            'info'
+          );
+        }
+        return;
+      }
+
+      if (opts?.manual) setSyncing(true);
+      const cacheKey = `dashboard_${currentScope}`;
+
       try {
         const membersQ = isAdmin
-          ? query(collection(db, 'members'), limit(30))
-          : query(collection(db, 'members'), where('status', '==', 'active'), limit(30));
+          ? query(collection(db, 'members'), limit(40))
+          : query(collection(db, 'members'), where('status', '==', 'active'), limit(40));
 
         const eventsQ = user
-          ? query(collection(db, 'events'), orderBy('date', 'asc'), limit(6))
+          ? query(collection(db, 'events'), orderBy('date', 'asc'), limit(20))
           : query(
               collection(db, 'events'),
               where('visibility', '==', 'public'),
-              limit(6)
+              limit(20)
             );
 
         const postsQ = user
-          ? query(collection(db, 'posts'), orderBy('createdAt', 'desc'), limit(4))
+          ? query(collection(db, 'posts'), orderBy('createdAt', 'desc'), limit(24))
           : query(
               collection(db, 'posts'),
               where('visibility', '==', 'public'),
-              limit(4)
+              limit(24)
             );
 
         const annQ = user
-          ? query(collection(db, 'announcements'), orderBy('createdAt', 'desc'), limit(3))
+          ? query(collection(db, 'announcements'), orderBy('createdAt', 'desc'), limit(4))
           : query(
               collection(db, 'announcements'),
               where('audience', '==', 'public'),
-              limit(3)
+              limit(4)
             );
 
         const [mSnap, eSnap, pSnap, aSnap] = await Promise.all([
@@ -131,220 +209,603 @@ export function DashboardView() {
           getDocs(annQ),
         ]);
 
+        let fetchedProjects: ProjectItem[] = [];
         let prCount = 0;
         let ptCount = 0;
         if (user) {
-          const [prCnt, ptCnt] = await Promise.all([
-            getCountFromServer(collection(db, 'projects')).catch(() => null),
+          const [prSnap, ptCnt] = await Promise.all([
+            getDocs(query(collection(db, 'projects'), limit(20))).catch(() => null),
             getCountFromServer(collection(db, 'partners')).catch(() => null),
           ]);
-          prCount = prCnt?.data().count || 0;
+          if (prSnap) {
+            fetchedProjects = prSnap.docs.map((d) => ({
+              id: d.id,
+              ...(d.data() as Omit<ProjectItem, 'id'>),
+            }));
+            prCount = fetchedProjects.length;
+          }
           ptCount = ptCnt?.data().count || 0;
         }
 
-        if (!active) return;
+        if (!alive()) return;
+
         const payload: DashboardCachePayload = {
-          members: mSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<MemberPublic, 'id'>) })),
-          events: eSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<EventItem, 'id'>) })),
-          posts: pSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<PostItem, 'id'>) })),
+          members: mSnap.docs.map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<MemberPublic, 'id'>),
+          })),
+          events: eSnap.docs.map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<EventItem, 'id'>),
+          })),
+          posts: pSnap.docs.map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<PostItem, 'id'>),
+          })),
           announcements: aSnap.docs.map((d) => ({
             id: d.id,
             ...(d.data() as Omit<AnnouncementItem, 'id'>),
           })),
+          projects: fetchedProjects,
           projectsCount: prCount,
           partnersCount: ptCount,
         };
+
         setMembers(payload.members);
         setEvents(payload.events);
         setPosts(payload.posts);
         setAnnouncements(payload.announcements);
+        setProjects(fetchedProjects);
         setProjectsCount(payload.projectsCount);
         setPartnersCount(payload.partnersCount);
         writeCache(cacheKey, payload);
+
+        // Persist relational snapshot to local PWA SQLite (IndexedDB-backed)
+        const syncedAt = await syncDashboardSnapshotToSqlite({
+          members: payload.members,
+          events: payload.events,
+          posts: payload.posts,
+          announcements: payload.announcements,
+          projects: fetchedProjects,
+          partnersCount: ptCount,
+          scope: currentScope,
+        });
+
+        if (alive()) {
+          await refreshAnalyticsFromLocal(
+            {
+              members: payload.members,
+              events: payload.events,
+              posts: payload.posts,
+              projects: fetchedProjects,
+            },
+            syncedAt
+          );
+          if (opts?.manual) {
+            toast(
+              pick(
+                'Synced Firebase data to local SQLite.',
+                'Données Firebase synchronisées dans SQLite local.',
+                'Amakuru ya Firebase yabitswe muri SQLite.'
+              ),
+              'success'
+            );
+          }
+        }
       } catch (err) {
         if (isQuotaExceededError(err)) {
           markQuotaExceeded();
+          if (opts?.manual) {
+            toast(
+              pick(
+                'Daily database quota reached — using local SQLite data.',
+                'Quota quotidien atteint — lecture locale SQLite active.',
+                'Quota y’uyu musi yaheze — dukoresha SQLite.'
+              ),
+              'info'
+            );
+          }
         } else {
-          console.warn('Dashboard load warning:', err);
+          console.warn('Dashboard sync warning:', err);
+          if (opts?.manual) {
+            toast(
+              pick(
+                'Could not sync right now — keeping local data.',
+                'Synchronisation impossible — données locales conservées.',
+                'Guhuza ntivyashobotse — amakuru abitswe agumaho.'
+              ),
+              'error'
+            );
+          }
         }
       } finally {
-        if (active) setLoading(false);
+        if (alive()) {
+          setLoading(false);
+          if (opts?.manual) setSyncing(false);
+        }
       }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [currentScope, isAdmin, isOnline, language, refreshAnalyticsFromLocal, toast, user]
+  );
+
+  useEffect(() => {
+    let active = true;
+    const cacheKey = `dashboard_${currentScope}`;
+
+    async function hydrateAndSync() {
+      // 1. Read instant offline-first snapshot from local PWA SQLite database
+      const sqliteSnap = await readDashboardSnapshotFromSqlite(currentScope);
+      const fresh = readCache<DashboardCachePayload>(cacheKey, 5 * 60 * 1000);
+      const stale = fresh || readCacheStale<DashboardCachePayload>(cacheKey);
+
+      if (!active) return;
+
+      if (sqliteSnap) {
+        setMembers(sqliteSnap.members);
+        setEvents(sqliteSnap.events);
+        setPosts(sqliteSnap.posts);
+        setAnnouncements(sqliteSnap.announcements);
+        setProjects(sqliteSnap.projects);
+        setProjectsCount(sqliteSnap.projects.length);
+        setPartnersCount(sqliteSnap.partnersCount);
+        await refreshAnalyticsFromLocal(
+          {
+            members: sqliteSnap.members,
+            events: sqliteSnap.events,
+            posts: sqliteSnap.posts,
+            projects: sqliteSnap.projects,
+          },
+          sqliteSnap.lastSyncedAt
+        );
+        setLoading(false);
+      } else if (stale) {
+        const staleProjects = stale.projects || [];
+        setMembers(stale.members || []);
+        setEvents(stale.events || []);
+        setPosts(stale.posts || []);
+        setAnnouncements(stale.announcements || []);
+        setProjects(staleProjects);
+        setProjectsCount(stale.projectsCount || staleProjects.length);
+        setPartnersCount(stale.partnersCount || 0);
+        await refreshAnalyticsFromLocal({
+          members: stale.members || [],
+          events: stale.events || [],
+          posts: stale.posts || [],
+          projects: staleProjects,
+        });
+        setLoading(false);
+      }
+
+      const sqliteIsFresh =
+        sqliteSnap?.lastSyncedAt && Date.now() - sqliteSnap.lastSyncedAt < 5 * 60 * 1000;
+
+      // Skip remote Firestore read if local SQLite/cache is fresh, offline, or quota-cooled
+      if (sqliteIsFresh || fresh || !isOnline || isQuotaExceededRecently()) {
+        if (active) setLoading(false);
+        return;
+      }
+
+      await syncFromFirebase({ isMounted: () => active });
     }
-    void loadDashboard();
+
+    void hydrateAndSync();
     return () => {
       active = false;
     };
-  }, [user, isAdmin]);
+  }, [currentScope, isOnline, refreshAnalyticsFromLocal, syncFromFirebase]);
+
+  // Re-localize chart labels if user switches language while on homepage
+  useEffect(() => {
+    if (members.length === 0 && events.length === 0 && posts.length === 0 && projects.length === 0) {
+      return;
+    }
+    void refreshAnalyticsFromLocal({ members, events, posts, projects }, analytics?.lastSyncedAt);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [localeTag]);
+
+  // Remove deleted items immediately when deleted anywhere else in the app
+  useEffect(() => {
+    const onDeleted = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ entity: string; ids: string[] }>).detail;
+      if (!detail || !Array.isArray(detail.ids) || detail.ids.length === 0) return;
+      const idSet = new Set(detail.ids);
+      if (detail.entity === 'posts') {
+        setPosts((prev) => {
+          const next = prev.filter((p) => !idSet.has(p.id));
+          void refreshAnalyticsFromLocal({ members, events, posts: next, projects }, analytics?.lastSyncedAt);
+          return next;
+        });
+      } else if (detail.entity === 'events') {
+        setEvents((prev) => {
+          const next = prev.filter((e) => !idSet.has(e.id));
+          void refreshAnalyticsFromLocal({ members, events: next, posts, projects }, analytics?.lastSyncedAt);
+          return next;
+        });
+      } else if (detail.entity === 'announcements') {
+        setAnnouncements((prev) => prev.filter((a) => !idSet.has(a.id)));
+      } else if (detail.entity === 'projects') {
+        setProjects((prev) => {
+          const next = prev.filter((pr) => !idSet.has(pr.id));
+          setProjectsCount(next.length);
+          void refreshAnalyticsFromLocal({ members, events, posts, projects: next }, analytics?.lastSyncedAt);
+          return next;
+        });
+      }
+    };
+    window.addEventListener(LOCAL_RECORD_DELETED_EVENT, onDeleted);
+    return () => window.removeEventListener(LOCAL_RECORD_DELETED_EVENT, onDeleted);
+  }, [analytics?.lastSyncedAt, events, members, posts, projects, refreshAnalyticsFromLocal]);
 
   const artistCount = members.filter((m) => m.isArtist).length;
   const featuredArtists = members.filter((m) => m.isFeatured || m.isArtist).slice(0, 4);
 
-  const deptDistribution = DEPARTMENTS.slice(0, 6).map((dept) => ({
-    name: dept.split(' ')[0],
-    members: members.filter((m) => m.department === dept).length,
-  }));
+  // Avoid showing un-fetched internal zero counts to public visitors
+  const stats = user
+    ? [
+        { label: t('home.totalMembers'), value: members.length, target: 'members' as const },
+        { label: t('home.activeArtists'), value: artistCount, target: 'artists' as const },
+        { label: t('home.ongoingProjects'), value: projectsCount, target: 'projects' as const },
+        { label: t('home.upcomingEvents'), value: events.length, target: 'activities' as const },
+        { label: t('home.departments'), value: DEPARTMENTS.length, target: 'departments' as const },
+        { label: t('home.partners'), value: partnersCount, target: 'partners' as const },
+      ]
+    : [
+        { label: t('home.totalMembers'), value: members.length, target: 'members' as const },
+        { label: t('home.activeArtists'), value: artistCount, target: 'artists' as const },
+        { label: t('home.upcomingEvents'), value: events.length, target: 'activities' as const },
+        { label: t('home.departments'), value: DEPARTMENTS.length, target: 'departments' as const },
+      ];
 
-  const stats = [
-    { label: t('home.totalMembers'), value: members.length, target: 'members' as const },
-    { label: t('home.activeArtists'), value: artistCount, target: 'artists' as const },
-    { label: t('home.ongoingProjects'), value: projectsCount, target: 'projects' as const },
-    { label: t('home.upcomingEvents'), value: events.length, target: 'activities' as const },
-    { label: t('home.departments'), value: DEPARTMENTS.length, target: 'departments' as const },
-    { label: t('home.partners'), value: partnersCount, target: 'partners' as const },
-  ];
-
-  const todayStr = new Date().toLocaleDateString(undefined, {
+  const todayStr = new Date().toLocaleDateString(localeTag, {
     weekday: 'long',
     year: 'numeric',
     month: 'long',
     day: 'numeric',
   });
 
+  const personaMeta: Record<
+    DashboardPersona,
+    { label: string; desc: string; ctaLabel: string; ctaAction: () => void }
+  > = {
+    visitor: {
+      label: pick('Public Visitor', 'Visiteur public', 'Umushitsi'),
+      desc: pick(
+        'Explore artists, events, gallery, and studio releases freely. Create an account to follow, save, and join the community.',
+        'Explorez librement les artistes, événements, galerie et productions musicales. Créez un compte pour interagir et suivre le collectif.',
+        'Raba abahinga, ibirori, amafoto n’umuziki. Iyandikishe kugira ukurikire ibishasha mu muhari.'
+      ),
+      ctaLabel: pick('Create Account', 'Créer un compte', 'Iyandikishe'),
+      ctaAction: () =>
+        openAuthModal(
+          'register',
+          pick(
+            'Join the community to like, comment, and save works.',
+            'Rejoignez la communauté pour interagir et enregistrer vos favoris.',
+            'Injira mu muhari kugira usangire kandi ubike ibigushimisha.'
+          )
+        ),
+    },
+    user: {
+      label: pick('Member Account', 'Compte connecté', 'Konti yinjijwe'),
+      desc: pick(
+        'Like, comment, follow artists, and browse publications. Apply for official membership from your profile.',
+        'Aimez, commentez, suivez les artistes et consultez les œuvres. Demandez le statut de membre depuis votre profil.',
+        'Kunda, andika ivyiyumviro, ukurikire abahinga. Saba kwinjira mu banywanyi b’umuhari.'
+      ),
+      ctaLabel: pick('My Profile', 'Mon profil', 'Umwirondoro'),
+      ctaAction: () => setActiveView('profile'),
+    },
+    artist: {
+      label: pick('Artist Space', 'Espace Artiste', 'Ikibanza c’Umuhinga'),
+      desc: pick(
+        'Browse showcases, manage your portfolio, and connect with upcoming events and studio schedules.',
+        'Consultez les expositions, gérez votre portfolio et suivez les événements et sorties du studio.',
+        'Raba ibikorwa, tunganya umwirondoro wawe w’ubuhinga kandi ukurikire ibirori.'
+      ),
+      ctaLabel: pick('Open Gallery', 'Ouvrir la galerie', 'Raba amafoto'),
+      ctaAction: () => setActiveView('gallery'),
+    },
+    member: {
+      label: pick('Official Member', 'Membre officiel', 'Umunywanyi wemewe'),
+      desc: pick(
+        'Access internal documents, event attendance, team messaging, and departmental schedules.',
+        'Accédez aux documents internes, présences aux événements, messagerie et agendas des départements.',
+        'Raba inyandiko z’imbere, ubutumwa bw’umurwi n’urutonde rw’ibikorwa.'
+      ),
+      ctaLabel: pick('Team Messages', 'Messages équipe', 'Ubutumwa'),
+      ctaAction: () => setActiveView('messages'),
+    },
+    moderator: {
+      label: pick('Moderation Desk', 'Modération', 'Gucungera amakuru'),
+      desc: pick(
+        'Review flagged items and oversee official community publications and approvals.',
+        'Examinez les signalements et supervisez la validation des publications officielles.',
+        'Suzuma ibyasabwe kandi ucungere amakuru yashizwe ahabona.'
+      ),
+      ctaLabel: pick('Open Console', 'Console Admin', 'Ubuyobozi'),
+      ctaAction: () => setActiveView('admin'),
+    },
+    manager: {
+      label: pick('Department Workspace', 'Espace Département', 'Ubuyobozi bw’igisata'),
+      desc: pick(
+        'Coordinate assigned events, tasks, studio sessions, and departmental notices.',
+        'Coordonnez les événements, tâches, sessions studio et annonces de votre département.',
+        'Tunganya ibikorwa, ibirori n’amatangazo vy’igisata cawe.'
+      ),
+      ctaLabel: pick('View Tasks', 'Voir les tâches', 'Raba ibikorwa'),
+      ctaAction: () => setActiveView('tasks'),
+    },
+    executive: {
+      label: pick('Executive Leadership', 'Direction exécutive', 'Ubuyobozi bukuru'),
+      desc: pick(
+        'Oversee memberships, approvals, finances, official notices, and strategic operations.',
+        'Supervisez les adhésions, validations, finances, communiqués et opérations stratégiques.',
+        'Kurikirana abanywanyi, ubutunzi, amatangazo n’imigambi y’umuhari.'
+      ),
+      ctaLabel: pick('Admin Console', 'Console Admin', 'Ubuyobozi'),
+      ctaAction: () => setActiveView('admin'),
+    },
+    super_admin: {
+      label: pick('Super Administrator', 'Super Administrateur', 'Umuyobozi mukuru'),
+      desc: pick(
+        'Full control over roles, About Us, gallery, music releases, publications, and platform settings.',
+        'Contrôle complet : rôles, page À propos, galerie, studio musical, publications et paramètres.',
+        'Ububasha bwose ku mwirondoro, amafoto, umuziki, amakuru n’amabwirizwa.'
+      ),
+      ctaLabel: pick('Admin Console', 'Administration', 'Ubuyobozi'),
+      ctaAction: () => setActiveView('admin'),
+    },
+    suspended: {
+      label: pick('Account Suspended', 'Compte suspendu', 'Konti yahagaritswe'),
+      desc: pick(
+        'Protected actions are temporarily paused. Contact organization leadership for review.',
+        'Les actions protégées sont suspendues. Contactez la direction pour réexamen.',
+        'Ibikorwa bikingiwe vyabaye bihagaritswe. Baza ubuyobozi bw’umuhari.'
+      ),
+      ctaLabel: pick('My Profile', 'Mon profil', 'Umwirondoro'),
+      ctaAction: () => setActiveView('profile'),
+    },
+  };
+
+  const activePersona = personaMeta[dashboardPersona];
+  const roleLabelList = userRoles.map((slug) => getRoleDisplayName(slug, roles)).join(', ');
+
+  const leadPost = posts[0];
+  const secondaryPosts = posts.slice(1, 4);
+
+  const openDisciplineInGallery = (category: string) => {
+    setGalleryPresetFilter(category);
+    setActiveView('gallery');
+  };
+
   return (
     <div className="space-y-6 sm:space-y-8 min-w-0">
-      {/* Hero Banner with Editorial Scrim */}
-      <section className="relative rounded-2xl overflow-hidden border border-neutral-200 dark:border-[#222427] min-h-[220px] sm:min-h-[260px] lg:min-h-[300px] flex items-end">
+      {/* 1. Editorial Hero Banner */}
+      <section className="relative rounded-2xl overflow-hidden border border-neutral-200 dark:border-[#222427] min-h-[290px] sm:min-h-[360px] lg:min-h-[410px] flex items-end bg-[#0E1012]">
         <MediaImage
-          src={BRAND_ASSETS.heroStage}
-          alt="UMURUNDI ART TEAM live stage"
-          className="absolute inset-0 w-full h-full object-cover"
-          onClick={() => openLightbox(BRAND_ASSETS.heroStage, 'UMURUNDI ART TEAM — Live Stage in Bujumbura')}
+          src={heroImageUrl}
+          alt=""
+          className="absolute inset-0 w-full h-full object-cover object-center cursor-zoom-in"
+          onClick={() => openLightbox(heroImageUrl, `${branding.orgName} — ${locationLabel}`)}
         />
-        <div className="absolute inset-0 bg-gradient-to-t from-black/92 via-black/55 to-black/15 pointer-events-none" />
-        <div className="relative z-10 w-full p-4 sm:p-6 lg:p-8 flex flex-col lg:flex-row lg:items-end justify-between gap-4 sm:gap-6">
+        <div className="absolute inset-0 bg-gradient-to-t from-black/92 via-black/48 to-black/15 pointer-events-none" />
+        <div className="relative z-10 w-full p-5 sm:p-8 lg:p-10 flex flex-col lg:flex-row lg:items-end justify-between gap-5">
           <div className="max-w-2xl min-w-0">
-            <p className="text-[11px] sm:text-xs font-medium text-neutral-300 mb-1.5 sm:mb-2">
-              {todayStr} · Ngozi, Burundi
+            <p className="text-xs font-medium text-neutral-200/90 mb-2 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+              <span className="capitalize">{todayStr}</span>
+              <span aria-hidden="true" className="text-neutral-400">·</span>
+              <span className="inline-flex items-center gap-1">
+                <MapPin className="w-3.5 h-3.5 text-neutral-300 shrink-0" />
+                {locationLabel}
+              </span>
             </p>
-            <h1 className="font-display text-xl sm:text-3xl lg:text-4xl font-bold text-white tracking-tight mb-2 break-words">
-              {profile ? `${profile.displayName.split(' ')[0]} · ${branding.orgName}` : t('home.welcome')}
+            <h1 className="font-display text-2xl sm:text-4xl lg:text-[2.75rem] font-bold text-white tracking-tight leading-[1.08] text-balance">
+              {profile ? `${profile.displayName.split(' ')[0]} — ${branding.orgName}` : t('home.welcome')}
             </h1>
-            <p className="text-xs sm:text-sm text-neutral-200 leading-relaxed max-w-xl">
-              {t('home.subtitle')}
+            <p className="mt-3 text-sm sm:text-[15px] text-neutral-200 leading-relaxed max-w-xl">
+              {cachedAbout?.tagline || t('home.subtitle')}
             </p>
           </div>
-          <div className="flex flex-wrap items-center gap-2 sm:gap-2.5 shrink-0 w-full sm:w-auto">
-            <button
-              type="button"
-              onClick={() => setActiveView('community')}
-              className="flex-1 sm:flex-none inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg text-xs sm:text-sm font-medium bg-[#C92335] hover:bg-[#B51F2C] text-white transition-colors whitespace-nowrap"
-            >
-              <Plus className="w-4 h-4 shrink-0" />
-              {t('home.newPost')}
-            </button>
+
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0 w-full sm:w-auto">
+            {isAdmin ? (
+              <button
+                type="button"
+                onClick={() => openComposer()}
+                className="flex-1 sm:flex-none inline-flex items-center justify-center gap-2 px-5 py-2.5 min-h-[44px] rounded-lg text-sm font-semibold bg-[#C92335] hover:bg-[#B51F2C] text-white transition-colors whitespace-nowrap shrink-0"
+              >
+                <Plus className="w-4 h-4 shrink-0" />
+                {t('home.newPost')}
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setActiveView('community')}
+                className="flex-1 sm:flex-none inline-flex items-center justify-center gap-2 px-5 py-2.5 min-h-[44px] rounded-lg text-sm font-semibold bg-[#C92335] hover:bg-[#B51F2C] text-white transition-colors whitespace-nowrap shrink-0"
+              >
+                <Compass className="w-4 h-4 shrink-0" />
+                {pick('Explore Community', 'Explorer la communauté', 'Raba ikibano')}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setActiveView('activities')}
-              className="flex-1 sm:flex-none inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg text-xs sm:text-sm font-medium bg-white/15 hover:bg-white/25 text-white backdrop-blur-xs transition-colors whitespace-nowrap"
+              className="flex-1 sm:flex-none inline-flex items-center justify-center gap-2 px-5 py-2.5 min-h-[44px] rounded-lg text-sm font-medium bg-white/15 hover:bg-white/25 text-white backdrop-blur-xs border border-white/15 transition-colors whitespace-nowrap shrink-0"
             >
               <CalendarDays className="w-4 h-4 shrink-0" />
-              {t('nav.activities')}
+              {pick('Events', 'Événements', 'Ibirori')}
             </button>
           </div>
         </div>
       </section>
 
-      {/* Clean KPI Row (6-up desktop, 2-up mobile, zero pill soup) */}
-      <section className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 sm:gap-3 lg:gap-4">
-        {stats.map((s) => (
+      {/* 2. Unified Role Utility Ribbon & Hairline KPI Strip */}
+      <section className="rounded-2xl bg-white dark:bg-[#121314] border border-neutral-200 dark:border-[#222427] overflow-hidden">
+        <div className="p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3.5">
+          <div className="flex items-start gap-3 min-w-0">
+            <div className="w-9 h-9 rounded-lg bg-[#168447]/10 text-[#168447] dark:text-[#44B878] flex items-center justify-center shrink-0 mt-0.5">
+              <ShieldCheck className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 flex-wrap">
+                <p className="text-sm font-semibold text-neutral-900 dark:text-white">
+                  {activePersona.label}
+                </p>
+                {roleLabelList && (
+                  <span className="text-xs text-neutral-500 dark:text-neutral-400">
+                    · {roleLabelList}
+                  </span>
+                )}
+              </div>
+              <p className="text-xs sm:text-[13px] text-neutral-600 dark:text-neutral-400 leading-relaxed mt-0.5 max-w-2xl">
+                {activePersona.desc}
+              </p>
+            </div>
+          </div>
           <button
-            key={s.label}
             type="button"
-            onClick={() => setActiveView(s.target)}
-            className="text-left p-3.5 sm:p-4 rounded-xl bg-white dark:bg-[#121314] border border-neutral-200 dark:border-[#222427] hover:border-[#C92335]/60 transition-colors min-w-0"
+            onClick={activePersona.ctaAction}
+            className="inline-flex items-center justify-center gap-1.5 px-4 py-2 min-h-[40px] rounded-lg text-xs font-semibold bg-neutral-900 dark:bg-white text-white dark:text-neutral-900 hover:opacity-90 transition-opacity shrink-0 whitespace-nowrap"
           >
-            <p className="text-[11px] sm:text-xs text-neutral-500 dark:text-neutral-400 truncate">
-              {s.label}
-            </p>
-            <p className="mt-1.5 sm:mt-2 font-mono text-xl sm:text-2xl font-semibold tabular-nums text-neutral-900 dark:text-white">
-              {loading ? '—' : s.value}
-            </p>
+            {activePersona.ctaLabel}
+            <ArrowUpRight className="w-3.5 h-3.5 shrink-0" />
           </button>
-        ))}
-      </section>
+        </div>
 
-      {/* Quick Actions Strip */}
-      <section className="grid grid-cols-1 min-[380px]:grid-cols-2 md:grid-cols-4 gap-2.5 sm:gap-3">
-        {[
-          { label: t('nav.community'), icon: Compass, view: 'community' as const, accent: 'text-[#C92335]' },
-          { label: t('nav.members'), icon: Users, view: 'members' as const, accent: 'text-[#168447]' },
-          { label: t('nav.projects'), icon: FolderKanban, view: 'projects' as const, accent: 'text-neutral-700 dark:text-neutral-200' },
-          { label: t('nav.artists'), icon: Mic2, view: 'artists' as const, accent: 'text-[#C92335]' },
-        ].map((action) => {
-          const Icon = action.icon;
-          return (
+        <div
+          className={`grid gap-px bg-neutral-200 dark:bg-[#222427] border-t border-neutral-200 dark:border-[#222427] ${
+            user ? 'grid-cols-2 sm:grid-cols-3 lg:grid-cols-6' : 'grid-cols-2 sm:grid-cols-4'
+          }`}
+        >
+          {stats.map((s) => (
             <button
-              key={action.label}
+              key={s.label}
               type="button"
-              onClick={() => setActiveView(action.view)}
-              className="flex items-center justify-between px-3.5 sm:px-4 py-3 sm:py-3.5 rounded-xl bg-white dark:bg-[#121314] border border-neutral-200 dark:border-[#222427] hover:bg-neutral-50 dark:hover:bg-[#181A1D] transition-colors min-w-0"
+              onClick={() => setActiveView(s.target)}
+              className="text-left px-4 py-3.5 sm:px-5 sm:py-4 bg-white dark:bg-[#121314] hover:bg-neutral-50 dark:hover:bg-[#181A1D] transition-colors min-w-0 group"
             >
-              <span className="flex items-center gap-2.5 text-xs sm:text-sm font-medium truncate min-w-0">
-                <Icon className={`w-4 h-4 shrink-0 ${action.accent}`} />
-                <span className="truncate">{action.label}</span>
-              </span>
-              <ArrowUpRight className="w-4 h-4 text-neutral-400 shrink-0" />
+              <p className="text-[11px] sm:text-xs text-neutral-500 dark:text-neutral-400 truncate group-hover:text-neutral-800 dark:group-hover:text-neutral-200 transition-colors">
+                {s.label}
+              </p>
+              <p className="mt-1 font-mono text-xl sm:text-2xl font-semibold tabular-nums text-neutral-900 dark:text-white">
+                {loading ? '—' : s.value}
+              </p>
             </button>
-          );
-        })}
+          ))}
+        </div>
       </section>
 
-      {/* Support Our Artistic Mission Banner */}
-      <section className="rounded-2xl bg-[#080909] text-white border border-[#222427] p-5 sm:p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div className="space-y-1 min-w-0">
-          <p className="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-[#B51F2C]">
-            <Heart className="w-3.5 h-3.5" />
-            Support Umurundi Arts Team
-          </p>
-          <h2 className="font-display text-lg sm:text-xl font-bold">
-            SUPPORT OUR ARTISTIC MISSION
-          </h2>
-          <p className="text-xs text-neutral-300 max-w-xl">
-            Contribute via Lumicash (FBu) or Bitcoin Lightning (sats) to develop young talents and preserve Burundian culture.
-          </p>
-        </div>
-        <div className="flex items-center gap-2.5 shrink-0">
+      {/* 3. Dynamic Engagement & Activities Analytics (Firebase → Local SQLite PWA) */}
+      <DashboardAnalytics
+        analytics={analytics}
+        loading={loading}
+        syncing={syncing}
+        isSignedIn={Boolean(user)}
+        isOnline={isOnline}
+        onSync={() => void syncFromFirebase({ manual: true })}
+        onNavigate={setActiveView}
+      />
+
+      {/* 4. Curated Artistic Disciplines Showcase (links directly to filtered Gallery) */}
+      <section className="space-y-4">
+        <div className="flex items-end justify-between gap-4 border-b border-neutral-200 dark:border-[#222427] pb-3">
+          <div className="min-w-0">
+            <h2 className="font-display text-xl sm:text-2xl font-semibold text-neutral-900 dark:text-white tracking-tight">
+              {pick('Artistic Disciplines', 'Disciplines artistiques', 'Ibisata vy’ubuhinga')}
+            </h2>
+            <p className="text-xs sm:text-sm text-neutral-500 dark:text-neutral-400 mt-0.5">
+              {pick(
+                'Explore our gallery across stage, sound, movement, and visual arts.',
+                'Explorez la galerie entre scène, musique, danse et arts visuels.',
+                'Raba amafoto y’ibirori, umuziki, intambo n’ubugeni.'
+              )}
+            </p>
+          </div>
           <button
             type="button"
-            onClick={() => setActiveView('support')}
-            className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg text-sm font-semibold bg-[#B51F2C] hover:bg-[#991924] text-white transition-colors whitespace-nowrap"
+            onClick={() => setActiveView('gallery')}
+            className="inline-flex items-center gap-1 text-xs sm:text-sm font-medium text-[#C92335] hover:underline whitespace-nowrap shrink-0"
           >
-            <Zap className="w-4 h-4" />
-            Support Us
+            {pick('Explore Gallery', 'Voir la galerie', 'Raba amafoto')}
+            <ArrowRight className="w-3.5 h-3.5 shrink-0" />
           </button>
+        </div>
+
+        <div className="grid grid-cols-1 min-[480px]:grid-cols-2 lg:grid-cols-4 gap-4">
+          {showcaseItems.map((item) => (
+            <button
+              key={item.category}
+              type="button"
+              onClick={() => openDisciplineInGallery(item.category)}
+              className="text-left group rounded-xl bg-white dark:bg-[#121314] border border-neutral-200 dark:border-[#222427] overflow-hidden hover:border-neutral-400 dark:hover:border-neutral-600 transition-colors flex flex-col min-w-0"
+            >
+              <div className="aspect-[4/3] w-full overflow-hidden bg-neutral-100 dark:bg-[#1A1C1F]">
+                <MediaImage
+                  src={item.imageUrl}
+                  alt=""
+                  className="w-full h-full object-cover group-hover:scale-[1.03] transition-transform duration-300"
+                />
+              </div>
+              <div className="p-3.5 sm:p-4 flex-1 flex flex-col justify-between gap-1.5">
+                <div className="min-w-0">
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="text-sm font-semibold text-neutral-900 dark:text-white group-hover:text-[#C92335] transition-colors truncate">
+                      {item.label}
+                    </h3>
+                    <ArrowUpRight className="w-3.5 h-3.5 text-neutral-400 group-hover:text-[#C92335] shrink-0 transition-colors" />
+                  </div>
+                  <p className="text-xs text-neutral-500 dark:text-neutral-400 line-clamp-2 mt-1 leading-relaxed">
+                    {item.caption}
+                  </p>
+                </div>
+              </div>
+            </button>
+          ))}
         </div>
       </section>
 
-      {/* Main Two-Column Grid: Announcements & Events + Dept Chart */}
-      <section className="grid lg:grid-cols-12 gap-5 lg:gap-6 items-start">
-        <div className="lg:col-span-7 space-y-5 lg:space-y-6 min-w-0">
+      {/* 4. Asymmetric Editorial Two-Column Grid */}
+      <section className="grid lg:grid-cols-12 gap-6 items-start">
+        {/* Left Column: Events & Publications */}
+        <div className="lg:col-span-7 space-y-6 min-w-0">
           {/* Upcoming Events */}
-          <div className="bg-white dark:bg-[#121314] border border-neutral-200 dark:border-[#222427] rounded-xl p-5">
-            <div className="flex items-center justify-between mb-4">
-              <h2 className="font-display text-lg font-semibold">{t('home.upcomingEvents')}</h2>
+          <div className="bg-white dark:bg-[#121314] border border-neutral-200 dark:border-[#222427] rounded-2xl p-5 sm:p-6">
+            <div className="flex items-center justify-between mb-4 pb-3 border-b border-neutral-200 dark:border-[#222427]">
+              <h2 className="font-display text-lg sm:text-xl font-semibold text-neutral-900 dark:text-white">
+                {t('home.upcomingEvents')}
+              </h2>
               <button
                 type="button"
                 onClick={() => setActiveView('activities')}
-                className="text-xs font-medium text-[#C92335] hover:underline whitespace-nowrap"
+                className="text-xs font-medium text-[#C92335] hover:underline whitespace-nowrap shrink-0"
               >
                 {t('home.viewAll')}
               </button>
             </div>
             {loading ? (
               <div className="space-y-3">
-                {[1, 2].map((i) => (
-                  <div key={i} className="h-20 rounded-lg bg-neutral-100 dark:bg-neutral-800/50 animate-pulse" />
+                {[1, 2, 3].map((i) => (
+                  <div
+                    key={i}
+                    className="h-20 rounded-lg bg-neutral-100 dark:bg-neutral-800/50 animate-pulse"
+                  />
                 ))}
               </div>
             ) : events.length === 0 ? (
-              <div className="py-8 text-center text-sm text-neutral-500">
-                <p>No upcoming events posted yet.</p>
+              <div className="py-10 text-center text-sm text-neutral-500 dark:text-neutral-400">
+                <p>
+                  {pick(
+                    'No upcoming events scheduled yet.',
+                    'Aucun événement à venir pour le moment.',
+                    'Nta birori birategekanwa muri iki gihe.'
+                  )}
+                </p>
                 {isAdmin && (
                   <button
                     type="button"
                     onClick={() => setActiveView('admin')}
-                    className="mt-3 px-3.5 py-2 text-xs font-medium rounded-lg bg-[#168447] text-white"
+                    className="mt-3 px-4 py-2 text-xs font-semibold rounded-lg bg-[#168447] hover:bg-[#126D3A] text-white transition-colors"
                   >
                     {t('home.loadSampleAdmin')}
                   </button>
@@ -353,184 +814,238 @@ export function DashboardView() {
             ) : (
               <div className="divide-y divide-neutral-200 dark:divide-[#222427]">
                 {events.slice(0, 4).map((ev) => (
-                  <div
+                  <button
                     key={ev.id}
+                    type="button"
                     onClick={() => setActiveView('activities')}
-                    className="py-3.5 first:pt-0 last:pb-0 flex gap-3 sm:gap-4 cursor-pointer group min-w-0"
+                    className="w-full text-left py-4 first:pt-0 last:pb-0 flex items-center gap-3.5 sm:gap-4 group min-w-0"
                   >
-                    <MediaImage
-                      src={ev.coverUrl || BRAND_ASSETS.heroStage}
-                      alt={ev.title}
-                      className="w-16 h-14 sm:w-20 sm:h-16 rounded-lg object-cover shrink-0"
-                    />
+                    <div className="w-20 h-16 sm:w-24 sm:h-[72px] rounded-lg overflow-hidden bg-neutral-100 dark:bg-[#1A1C1F] shrink-0">
+                      <MediaImage
+                        src={ev.coverUrl || BRAND_ASSETS.heroStage}
+                        alt=""
+                        className="w-full h-full object-cover group-hover:scale-[1.03] transition-transform duration-200"
+                      />
+                    </div>
                     <div className="min-w-0 flex-1">
                       <p className="text-xs text-neutral-500 dark:text-neutral-400">
                         <span className="capitalize">{ev.type}</span> · {ev.date} · {ev.time || 'TBA'}
                       </p>
-                      <h3 className="text-sm font-semibold text-neutral-900 dark:text-white group-hover:text-[#C92335] transition-colors truncate mt-0.5">
+                      <h3 className="text-sm sm:text-[15px] font-semibold text-neutral-900 dark:text-white group-hover:text-[#C92335] transition-colors truncate mt-0.5">
                         {ev.title}
                       </h3>
-                      <p className="text-xs text-neutral-500 truncate mt-0.5">{ev.location}</p>
+                      <p className="text-xs text-neutral-500 dark:text-neutral-400 truncate mt-0.5">
+                        {ev.location}
+                      </p>
                     </div>
-                  </div>
+                    <ArrowRight className="w-4 h-4 text-neutral-300 dark:text-neutral-600 group-hover:text-[#C92335] shrink-0 hidden sm:block transition-colors" />
+                  </button>
                 ))}
               </div>
             )}
           </div>
 
-          {/* Recent Community Posts */}
-          <div className="bg-white dark:bg-[#121314] border border-neutral-200 dark:border-[#222427] rounded-xl p-5">
-            <div className="flex items-center justify-between mb-4">
-              <h2 className="font-display text-lg font-semibold">{t('home.recentPosts')}</h2>
+          {/* Recent Community Publications (Lead + Secondary editorial hierarchy) */}
+          <div className="bg-white dark:bg-[#121314] border border-neutral-200 dark:border-[#222427] rounded-2xl p-5 sm:p-6">
+            <div className="flex items-center justify-between mb-4 pb-3 border-b border-neutral-200 dark:border-[#222427]">
+              <h2 className="font-display text-lg sm:text-xl font-semibold text-neutral-900 dark:text-white">
+                {t('home.recentPosts')}
+              </h2>
               <button
                 type="button"
                 onClick={() => setActiveView('community')}
-                className="text-xs font-medium text-[#C92335] hover:underline whitespace-nowrap"
+                className="text-xs font-medium text-[#C92335] hover:underline whitespace-nowrap shrink-0"
               >
                 {t('home.openFeed')}
               </button>
             </div>
             {posts.length === 0 ? (
-              <p className="text-sm text-neutral-500 py-6 text-center">{t('common.noData')}</p>
+              <p className="text-sm text-neutral-500 dark:text-neutral-400 py-8 text-center">
+                {t('common.noData')}
+              </p>
             ) : (
-              <div className="grid sm:grid-cols-2 gap-4">
-                {posts.slice(0, 4).map((post) => (
+              <div className="space-y-5">
+                {leadPost && (
                   <article
-                    key={post.id}
                     onClick={() => setActiveView('community')}
                     className="cursor-pointer group"
                   >
-                    <div className="aspect-[16/10] rounded-lg overflow-hidden mb-2.5 bg-neutral-900">
+                    <div className="aspect-[16/9] rounded-xl overflow-hidden bg-neutral-100 dark:bg-[#1A1C1F] mb-3">
                       <MediaImage
-                        src={post.imageUrl || BRAND_ASSETS.slamPoetry}
-                        alt={post.authorName}
-                        className="w-full h-full object-cover group-hover:scale-[1.02] transition-transform duration-200"
+                        src={leadPost.imageUrl || BRAND_ASSETS.slamPoetry}
+                        alt=""
+                        className="w-full h-full object-cover group-hover:scale-[1.02] transition-transform duration-300"
                       />
                     </div>
                     <p className="text-xs text-neutral-500 dark:text-neutral-400">
-                      {post.category} · {post.authorName}
+                      {leadPost.category} · {leadPost.authorName}
                     </p>
-                    <p className="text-sm text-neutral-800 dark:text-neutral-200 line-clamp-2 mt-1">
-                      {post.content}
+                    <p className="text-sm sm:text-base font-medium text-neutral-900 dark:text-neutral-100 group-hover:text-[#C92335] transition-colors line-clamp-3 mt-1 leading-relaxed">
+                      {leadPost.content}
                     </p>
                   </article>
-                ))}
+                )}
+
+                {secondaryPosts.length > 0 && (
+                  <div className="grid sm:grid-cols-3 gap-4 pt-4 border-t border-neutral-200 dark:border-[#222427]">
+                    {secondaryPosts.map((post) => (
+                      <article
+                        key={post.id}
+                        onClick={() => setActiveView('community')}
+                        className="cursor-pointer group min-w-0"
+                      >
+                        <div className="aspect-[4/3] rounded-lg overflow-hidden mb-2 bg-neutral-100 dark:bg-[#1A1C1F]">
+                          <MediaImage
+                            src={post.imageUrl || BRAND_ASSETS.slamPoetry}
+                            alt=""
+                            className="w-full h-full object-cover group-hover:scale-[1.03] transition-transform duration-200"
+                          />
+                        </div>
+                        <p className="text-[11px] text-neutral-500 dark:text-neutral-400 truncate">
+                          {post.category} · {post.authorName}
+                        </p>
+                        <p className="text-xs sm:text-[13px] text-neutral-800 dark:text-neutral-200 group-hover:text-[#C92335] transition-colors line-clamp-2 mt-1 leading-snug">
+                          {post.content}
+                        </p>
+                      </article>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
           </div>
         </div>
 
-        {/* Right Column: Latest Announcements & Department Distribution */}
-        <div className="lg:col-span-5 space-y-5 lg:space-y-6 min-w-0">
-          <div className="bg-white dark:bg-[#121314] border border-neutral-200 dark:border-[#222427] rounded-xl p-4 sm:p-5">
-            <div className="flex items-center justify-between mb-4">
-              <h2 className="font-display text-lg font-semibold flex items-center gap-2">
-                <Megaphone className="w-4 h-4 text-[#C92335]" />
+        {/* Right Column: Announcements, Featured Artists, Department Chart */}
+        <div className="lg:col-span-5 space-y-6 min-w-0">
+          {/* Latest Announcements */}
+          <div className="bg-white dark:bg-[#121314] border border-neutral-200 dark:border-[#222427] rounded-2xl p-5 sm:p-6">
+            <div className="flex items-center justify-between mb-4 pb-3 border-b border-neutral-200 dark:border-[#222427]">
+              <h2 className="font-display text-lg font-semibold flex items-center gap-2 text-neutral-900 dark:text-white">
+                <Megaphone className="w-4 h-4 text-[#C92335] shrink-0" />
                 {t('home.latestNews')}
               </h2>
               <button
                 type="button"
                 onClick={() => setActiveView('communications')}
-                className="text-xs font-medium text-[#C92335] hover:underline"
+                className="text-xs font-medium text-[#C92335] hover:underline whitespace-nowrap shrink-0"
               >
                 {t('common.all')}
               </button>
             </div>
             {announcements.length === 0 ? (
-              <p className="text-sm text-neutral-500 py-4 text-center">{t('common.noData')}</p>
+              <p className="text-sm text-neutral-500 dark:text-neutral-400 py-5 text-center">
+                {t('common.noData')}
+              </p>
             ) : (
               <div className="divide-y divide-neutral-200 dark:divide-[#222427]">
                 {announcements.map((a) => (
-                  <div
+                  <button
                     key={a.id}
+                    type="button"
                     onClick={() => setActiveView('communications')}
-                    className="py-3.5 first:pt-0 last:pb-0 cursor-pointer group"
+                    className="w-full text-left py-3.5 first:pt-0 last:pb-0 group"
                   >
                     <p className="text-xs text-neutral-500 dark:text-neutral-400">
-                      <span className={a.priority === 'urgent' ? 'text-[#C92335] font-medium' : ''}>
+                      <span
+                        className={
+                          a.priority === 'urgent' ? 'text-[#C92335] font-semibold' : 'capitalize'
+                        }
+                      >
                         {a.kind}
                       </span>{' '}
                       · {a.authorName}
                     </p>
-                    <h3 className="text-sm font-semibold group-hover:text-[#C92335] transition-colors mt-0.5">
+                    <h3 className="text-sm font-semibold text-neutral-900 dark:text-white group-hover:text-[#C92335] transition-colors mt-0.5">
                       {a.title}
                     </h3>
-                    <p className="text-xs text-neutral-500 dark:text-neutral-400 line-clamp-2 mt-1">
+                    <p className="text-xs text-neutral-500 dark:text-neutral-400 line-clamp-2 mt-1 leading-relaxed">
                       {a.body}
                     </p>
-                  </div>
+                  </button>
                 ))}
               </div>
             )}
           </div>
 
-          <div className="bg-white dark:bg-[#121314] border border-neutral-200 dark:border-[#222427] rounded-xl p-4 sm:p-5 min-w-0">
-            <h2 className="font-display text-lg font-semibold mb-1">{t('home.membersByDept')}</h2>
-            <p className="text-xs text-neutral-500 dark:text-neutral-400 mb-4">
-              {t('home.membersByDeptSub')}
-            </p>
-            <div className="h-[200px] sm:h-[210px] w-full min-w-0">
-              <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={deptDistribution} margin={{ top: 6, right: 8, left: -24, bottom: 0 }}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="rgba(148,163,184,0.16)" />
-                  <XAxis dataKey="name" tick={{ fontSize: 11, fill: '#9CA3AF' }} axisLine={false} tickLine={false} />
-                  <YAxis allowDecimals={false} tick={{ fontSize: 11, fill: '#9CA3AF' }} axisLine={false} tickLine={false} />
-                  <Tooltip
-                    contentStyle={{
-                      backgroundColor: '#121314',
-                      border: '1px solid #2A2D32',
-                      borderRadius: '8px',
-                      fontSize: '12px',
-                      color: '#fff',
-                    }}
-                  />
-                  <Bar dataKey="members" fill="#168447" radius={[4, 4, 0, 0]} />
-                </BarChart>
-              </ResponsiveContainer>
-            </div>
-          </div>
-
-          {/* Featured Artists Preview */}
-          <div className="bg-white dark:bg-[#121314] border border-neutral-200 dark:border-[#222427] rounded-xl p-5">
-            <div className="flex items-center justify-between mb-4">
-              <h2 className="font-display text-lg font-semibold">{t('home.featuredArtists')}</h2>
+          {/* Featured Artists */}
+          <div className="bg-white dark:bg-[#121314] border border-neutral-200 dark:border-[#222427] rounded-2xl p-5 sm:p-6">
+            <div className="flex items-center justify-between mb-4 pb-3 border-b border-neutral-200 dark:border-[#222427]">
+              <h2 className="font-display text-lg font-semibold text-neutral-900 dark:text-white">
+                {t('home.featuredArtists')}
+              </h2>
               <button
                 type="button"
                 onClick={() => setActiveView('artists')}
-                className="text-xs font-medium text-[#C92335] hover:underline"
+                className="text-xs font-medium text-[#C92335] hover:underline whitespace-nowrap shrink-0"
               >
                 {t('home.directory')}
               </button>
             </div>
             {featuredArtists.length === 0 ? (
-              <p className="text-sm text-neutral-500 py-4 text-center">{t('common.noData')}</p>
+              <p className="text-sm text-neutral-500 dark:text-neutral-400 py-5 text-center">
+                {t('common.noData')}
+              </p>
             ) : (
-              <div className="space-y-3">
+              <div className="divide-y divide-neutral-200 dark:divide-[#222427]">
                 {featuredArtists.map((artist) => (
-                  <div
+                  <button
                     key={artist.uid}
+                    type="button"
                     onClick={() => setActiveView('artists')}
-                    className="flex items-center gap-3 cursor-pointer group"
+                    className="w-full text-left py-3 first:pt-0 last:pb-0 flex items-center gap-3 group min-w-0"
                   >
                     <MediaImage
                       src={artist.photoUrl || branding.logoUrl || BRAND_ASSETS.logo}
-                      alt={artist.displayName}
+                      alt=""
                       className="w-11 h-11 rounded-full object-cover shrink-0 border border-neutral-200 dark:border-neutral-800"
                     />
                     <div className="min-w-0 flex-1">
-                      <p className="text-sm font-semibold truncate group-hover:text-[#C92335] transition-colors">
+                      <p className="text-sm font-semibold text-neutral-900 dark:text-white truncate group-hover:text-[#C92335] transition-colors">
                         {artist.displayName}
                       </p>
                       <p className="text-xs text-neutral-500 dark:text-neutral-400 truncate">
                         {artist.discipline} · {artist.department}
                       </p>
                     </div>
-                  </div>
+                  </button>
                 ))}
               </div>
             )}
           </div>
         </div>
+      </section>
+
+      {/* 5. Quiet Mission & Support Section */}
+      <section className="rounded-2xl bg-[#0E1012] text-white border border-[#222427] p-6 sm:p-8 flex flex-col sm:flex-row sm:items-center justify-between gap-5">
+        <div className="space-y-1.5 min-w-0 max-w-xl">
+          <p className="inline-flex items-center gap-1.5 text-xs font-medium text-neutral-300">
+            <Heart className="w-3.5 h-3.5 text-[#C92335] shrink-0" />
+            {branding.orgName}
+          </p>
+          <h2 className="font-display text-xl sm:text-2xl font-bold tracking-tight text-white text-balance">
+            {pick(
+              'Support our artistic mission',
+              'Soutenir notre mission artistique',
+              'Shigikira umugambi wacu w’ubuhinga'
+            )}
+          </h2>
+          <p className="text-xs sm:text-sm text-neutral-300 leading-relaxed">
+            {pick(
+              'Contribute via Lumicash (FBu) or Bitcoin Lightning (sats) to mentor young talents and preserve Burundian culture.',
+              'Contribuez via Lumicash (FBu) ou Bitcoin Lightning (sats) pour accompagner les jeunes talents et préserver la culture burundaise.',
+              'Terera biciye kuri Lumicash (FBu) canke Bitcoin Lightning (sats) kugira duteze imbere impano z’urwaruka n’imico y’Uburundi.'
+            )}
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => setActiveView('support')}
+          className="inline-flex items-center justify-center gap-2 px-5 py-2.5 min-h-[44px] rounded-lg text-sm font-semibold bg-[#C92335] hover:bg-[#B51F2C] text-white transition-colors whitespace-nowrap shrink-0 self-start sm:self-center"
+        >
+          <Zap className="w-4 h-4 shrink-0" />
+          {pick('Support Us', 'Nous soutenir', 'Dushigikire')}
+        </button>
       </section>
     </div>
   );

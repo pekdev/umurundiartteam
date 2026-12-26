@@ -38,6 +38,15 @@ import { useApp } from '../context/AppContext';
 import { BRAND_ASSETS, formatFbu, MEDIA_PRESETS } from '../lib/assets';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import { buildEventDirectUrl, buildGoogleMapsUrl } from '../lib/qrLinks';
+import {
+  isQuotaExceededError,
+  isQuotaExceededRecently,
+  markQuotaExceeded,
+  readCache,
+  readCacheStale,
+  writeCache,
+} from '../lib/readCache';
+import { notifyLocalRecordDeleted } from '../lib/sqliteDb';
 import type { AttendanceRecord, EventItem, EventReport } from '../lib/types';
 
 export function ActivitiesView() {
@@ -46,7 +55,7 @@ export function ActivitiesView() {
   const canCreateActivity = can('activities.create');
   const canDeleteActivity = can('activities.delete');
   const canManageReports = can('activities.report');
-  const [events, setEvents] = useState<EventItem[]>([]);
+  const [events, setEvents] = useState<EventItem[]>(() => readCacheStale<EventItem[]>('events_v1') || []);
   const [typeFilter, setTypeFilter] = useState('all');
   const [viewMode, setViewMode] = useState<'cards' | 'calendar'>('cards');
   const [calCursor, setCalCursor] = useState(() => {
@@ -76,35 +85,50 @@ export function ActivitiesView() {
   const [repAttendance, setRepAttendance] = useState('0');
   const [repExpense, setRepExpense] = useState('0');
 
-  const loadEvents = async () => {
+  const loadEvents = async (force = false) => {
+    if (!force) {
+      const fresh = readCache<EventItem[]>('events_v1', 5 * 60 * 1000);
+      if (fresh) {
+        setEvents(fresh);
+        setLoading(false);
+        return;
+      }
+    }
+    if (isQuotaExceededRecently()) {
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     try {
       const q = user
-        ? query(collection(db, 'events'), orderBy('date', 'asc'), limit(60))
-        : query(collection(db, 'events'), where('visibility', '==', 'public'), limit(60));
+        ? query(collection(db, 'events'), orderBy('date', 'asc'), limit(40))
+        : query(collection(db, 'events'), where('visibility', '==', 'public'), limit(40));
       const snap = await getDocs(q);
       const list = snap.docs.map((d) => ({
         id: d.id,
         ...(d.data() as Omit<EventItem, 'id'>),
       }));
       setEvents(list);
+      writeCache('events_v1', list);
 
-      if (user) {
+      if (user && !isQuotaExceededRecently()) {
         const nextRsvp = new Set<string>();
-        await Promise.all(
-          list.slice(0, 20).map(async (ev) => {
-            try {
-              const att = await getDoc(doc(db, 'events', ev.id, 'attendance', user.uid));
-              if (att.exists() && att.data().status !== 'excused') nextRsvp.add(ev.id);
-            } catch {
-              // ignore
+        for (const ev of list.slice(0, 10)) {
+          try {
+            const att = await getDoc(doc(db, 'events', ev.id, 'attendance', user.uid));
+            if (att.exists() && att.data().status !== 'excused') nextRsvp.add(ev.id);
+          } catch (err) {
+            if (isQuotaExceededError(err)) {
+              markQuotaExceeded();
+              break;
             }
-          })
-        );
+          }
+        }
         setRsvpedIds(nextRsvp);
       }
     } catch (error) {
-      handleFirestoreError(error, OperationType.LIST, 'events');
+      if (isQuotaExceededError(error)) markQuotaExceeded();
+      else handleFirestoreError(error, OperationType.LIST, 'events');
     } finally {
       setLoading(false);
     }
@@ -272,6 +296,7 @@ export function ActivitiesView() {
   const handleDelete = async (id: string) => {
     try {
       await deleteDoc(doc(db, 'events', id));
+      void notifyLocalRecordDeleted('events', id);
       setDetailEvent(null);
       toast('Event deleted', 'info');
       await loadEvents();

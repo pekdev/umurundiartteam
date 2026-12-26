@@ -44,10 +44,14 @@ import {
 } from '../lib/firebase';
 import {
   DEFAULT_SYSTEM_ROLES,
+  getDashboardPersona,
   resolveEffectivePermissions,
+  type DashboardPersona,
 } from '../lib/rbac';
 import {
+  buildTestAlertPayload,
   getPushPermissionState,
+  getPushVolume,
   isPushEnabledPreference,
   isPushSoundEnabled,
   playWhatsAppStyleChime,
@@ -55,7 +59,9 @@ import {
   resolveNotificationMedia,
   setPushEnabledPreference,
   setPushSoundEnabled as savePushSoundPreference,
-  showNativeNotification,
+  setPushVolume as savePushVolumePreference,
+  showExternalNotificationDetailed,
+  TEST_NOTIFICATION_SCENARIOS,
   type PushPermissionState,
   type RichPushAlert,
 } from '../lib/pushNotifications';
@@ -95,6 +101,7 @@ interface AppContextValue {
   isAdmin: boolean;
   isSuperAdmin: boolean;
   isSuspended: boolean;
+  dashboardPersona: DashboardPersona;
   roles: RoleDefinition[];
   userRoles: string[];
   effectivePermissions: Set<string>;
@@ -108,16 +115,22 @@ interface AppContextValue {
   branding: { orgName: string; tagline: string; logoUrl: string };
   refreshBranding: () => Promise<void>;
   notifications: NotificationItem[];
+  simulatedNotifications: Array<RichPushAlert & { isRead: boolean }>;
+  markSimulatedNotificationsRead: () => void;
+  clearSimulatedNotifications: () => void;
   unreadCount: number;
   pushPermission: PushPermissionState;
   pushEnabled: boolean;
   pushSoundEnabled: boolean;
+  pushVolume: number;
+  setPushVolumeValue: (volume: number) => void;
   togglePushSound: () => void;
   activePushAlert: RichPushAlert | null;
-  dismissPushAlert: () => void;
+  activePushAlerts: RichPushAlert[];
+  dismissPushAlert: (id?: string) => void;
   enablePushNotifications: () => Promise<boolean>;
   disablePushNotifications: () => void;
-  sendTestPushNotification: () => Promise<void>;
+  sendTestPushNotification: (scenarioId?: string) => Promise<void>;
   theme: 'dark' | 'light';
   toggleTheme: () => void;
   language: string;
@@ -164,7 +177,8 @@ interface AppContextValue {
   closeComposer: () => void;
   authModalOpen: boolean;
   authModalTab: 'signin' | 'register' | 'reset';
-  openAuthModal: (tab?: 'signin' | 'register' | 'reset') => void;
+  authModalReason: string;
+  openAuthModal: (tab?: 'signin' | 'register' | 'reset', reason?: string) => void;
   closeAuthModal: () => void;
 }
 
@@ -221,7 +235,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     () => getPushPermissionState() === 'granted' && isPushEnabledPreference()
   );
   const [pushSoundEnabled, setPushSoundEnabled] = useState<boolean>(() => isPushSoundEnabled());
-  const [activePushAlert, setActivePushAlert] = useState<RichPushAlert | null>(null);
+  const [pushVolume, setPushVolumeState] = useState<number>(() => getPushVolume());
+  const [activePushAlerts, setActivePushAlerts] = useState<RichPushAlert[]>([]);
+  const [simulatedNotifications, setSimulatedNotifications] = useState<
+    Array<RichPushAlert & { isRead: boolean }>
+  >([]);
   const syncingDraftsRef = useRef(false);
   const syncedDraftIdsRef = useRef<Set<string>>(new Set());
   const seenNotifIdsRef = useRef<Set<string>>(new Set());
@@ -233,6 +251,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [composerPreset, setComposerPreset] = useState<CreatePostPreset | null>(null);
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [authModalTab, setAuthModalTab] = useState<'signin' | 'register' | 'reset'>('signin');
+  const [authModalReason, setAuthModalReason] = useState('');
 
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
     if (typeof window === 'undefined') return 'dark';
@@ -298,14 +317,20 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     clearQuotaExceeded();
   }, []);
 
+  const brandingLogoRef = useRef(branding.logoUrl);
+  useEffect(() => {
+    brandingLogoRef.current = branding.logoUrl;
+  }, [branding.logoUrl]);
+
   const refreshBranding = useCallback(async (force = false) => {
     if (!force) {
-      const cached = readCache<typeof DEFAULT_BRANDING>('branding_v1', 15 * 60 * 1000);
+      const cached = readCache<typeof DEFAULT_BRANDING>('branding_v1', 30 * 60 * 1000);
       if (cached) {
         setBranding(cached);
         return;
       }
     }
+    if (isQuotaExceededRecently()) return;
     try {
       const snap = await getDoc(doc(db, 'settings', 'branding'));
       if (snap.exists()) {
@@ -327,12 +352,25 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     void refreshBranding();
   }, [refreshBranding]);
 
-  // Live subscription to dynamic RBAC roles collection
-  const refreshRoles = useCallback(async () => {
+  // Cached, bounded loader for dynamic RBAC roles (saves ~16+ live read units per mount)
+  const refreshRoles = useCallback(async (force = false) => {
+    if (!force) {
+      const cached = readCache<RoleDefinition[]>('roles_v1', 30 * 60 * 1000);
+      if (cached && cached.length > 0) {
+        setRoles(cached);
+        return;
+      }
+    }
+    if (isQuotaExceededRecently()) {
+      const stale = readCacheStale<RoleDefinition[]>('roles_v1');
+      setRoles(stale && stale.length > 0 ? stale : DEFAULT_SYSTEM_ROLES);
+      return;
+    }
     try {
-      const snap = await getDocs(collection(db, 'roles'));
+      const snap = await getDocs(query(collection(db, 'roles'), limit(40)));
       if (snap.empty) {
         setRoles(DEFAULT_SYSTEM_ROLES);
+        writeCache('roles_v1', DEFAULT_SYSTEM_ROLES);
         return;
       }
       const list: RoleDefinition[] = snap.docs.map((d) => ({
@@ -345,41 +383,26 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         if (!known.has(def.slug)) list.push(def);
       }
       setRoles(list);
-    } catch {
-      setRoles(DEFAULT_SYSTEM_ROLES);
+      writeCache('roles_v1', list);
+    } catch (err) {
+      if (isQuotaExceededError(err)) markQuotaExceeded();
+      const stale = readCacheStale<RoleDefinition[]>('roles_v1');
+      setRoles(stale && stale.length > 0 ? stale : DEFAULT_SYSTEM_ROLES);
     }
   }, []);
 
   useEffect(() => {
-    const unsub = onSnapshot(
-      collection(db, 'roles'),
-      (snap) => {
-        if (snap.empty) {
-          setRoles(DEFAULT_SYSTEM_ROLES);
-          return;
-        }
-        const list: RoleDefinition[] = snap.docs.map((d) => ({
-          id: d.id,
-          ...(d.data() as Omit<RoleDefinition, 'id'>),
-        }));
-        const known = new Set(list.map((r) => r.slug));
-        for (const def of DEFAULT_SYSTEM_ROLES) {
-          if (!known.has(def.slug)) list.push(def);
-        }
-        setRoles(list);
-      },
-      () => setRoles(DEFAULT_SYSTEM_ROLES)
-    );
-    return unsub;
-  }, []);
+    void refreshRoles();
+  }, [refreshRoles]);
 
-  // Ensure default 11 system roles exist in Firestore once (avoid redundant reads on every login)
+  // Ensure default 16 system roles exist in Firestore once (avoid redundant reads on every login)
   const ensureDefaultRolesSeeded = useCallback(async () => {
-    if (typeof window !== 'undefined' && window.localStorage.getItem('umurundi_roles_seeded_v1') === 'true') {
+    if (isQuotaExceededRecently()) return;
+    if (typeof window !== 'undefined' && window.localStorage.getItem('umurundi_roles_seeded_v2') === 'true') {
       return;
     }
     try {
-      const existing = await getDocs(collection(db, 'roles'));
+      const existing = await getDocs(query(collection(db, 'roles'), limit(40)));
       const existingSlugs = new Set(existing.docs.map((d) => d.id));
       let wroteAny = false;
       for (const def of DEFAULT_SYSTEM_ROLES) {
@@ -398,7 +421,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         }
       }
       if (!wroteAny || existingSlugs.size >= 0) {
-        window.localStorage.setItem('umurundi_roles_seeded_v1', 'true');
+        window.localStorage.setItem('umurundi_roles_seeded_v2', 'true');
       }
     } catch (err) {
       if (isQuotaExceededError(err)) markQuotaExceeded();
@@ -466,8 +489,25 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     toast('Offline drafts cleared', 'info');
   }, [toast]);
 
-  const dismissPushAlert = useCallback(() => {
-    setActivePushAlert(null);
+  const dismissPushAlert = useCallback((id?: string) => {
+    if (!id) {
+      setActivePushAlerts([]);
+      return;
+    }
+    setActivePushAlerts((prev) => prev.filter((item) => item.id !== id));
+  }, []);
+
+  const markSimulatedNotificationsRead = useCallback(() => {
+    setSimulatedNotifications((prev) => prev.map((n) => ({ ...n, isRead: true })));
+  }, []);
+
+  const clearSimulatedNotifications = useCallback(() => {
+    setSimulatedNotifications([]);
+  }, []);
+
+  const setPushVolumeValue = useCallback((volume: number) => {
+    const saved = savePushVolumePreference(volume);
+    setPushVolumeState(saved);
   }, []);
 
   const togglePushSound = useCallback(() => {
@@ -475,7 +515,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const next = !prev;
       savePushSoundPreference(next);
       if (next) {
-        playWhatsAppStyleChime();
+        playWhatsAppStyleChime(getPushVolume());
       }
       toast(
         next ? 'Notification sound enabled' : 'Notification sound muted',
@@ -486,27 +526,33 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, [toast]);
 
   const triggerRichPushAlert = useCallback(
-    (alert: Omit<RichPushAlert, 'id' | 'createdAtMs'>) => {
+    (alert: Omit<RichPushAlert, 'id' | 'createdAtMs'>, recordSimulated = false) => {
       const soundOn = isPushSoundEnabled();
-      if (soundOn) {
-        playWhatsAppStyleChime();
+      const volume = getPushVolume();
+      if (soundOn && volume > 0) {
+        playWhatsAppStyleChime(volume);
       }
       const nextAlert: RichPushAlert = {
         ...alert,
         id: `push-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         createdAtMs: Date.now(),
+        durationMs: alert.durationMs || 6500,
       };
-      setActivePushAlert(nextAlert);
+      // Keep at most 3 simultaneous stacked banners visible
+      setActivePushAlerts((prev) => [nextAlert, ...prev].slice(0, 3));
+      if (recordSimulated) {
+        setSimulatedNotifications((prev) => [{ ...nextAlert, isRead: false }, ...prev].slice(0, 12));
+      }
 
-      if (isPushEnabledPreference() && getPushPermissionState() === 'granted') {
-        void showNativeNotification({
+      if (getPushPermissionState() === 'granted' && (recordSimulated || isPushEnabledPreference())) {
+        void showExternalNotificationDetailed({
           title: alert.title,
           body: alert.actorName ? `${alert.actorName}: ${alert.body}` : alert.body,
           tag: `umurundi-${alert.type || 'alert'}-${Date.now()}`,
           targetView: alert.targetView || 'community',
           image: alert.imageUrl,
           icon: alert.imageUrl || '/pwa-192x192.png',
-          silent: !soundOn,
+          silent: !soundOn || volume <= 0,
         });
       }
     },
@@ -518,25 +564,36 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setPushPermission(state);
     if (state === 'granted') {
       setPushEnabled(true);
-      toast('Push notifications enabled', 'success');
-      triggerRichPushAlert({
-        title: branding.orgName,
-        actorName: 'Notifications',
-        body: 'Alertes push activées avec son et aperçu photo en direct.',
-        imageUrl: BRAND_ASSETS.heroStage,
-        targetView: 'community',
-        type: 'announcement',
-      });
+      toast('External browser notifications authorized!', 'success');
+      triggerRichPushAlert(
+        {
+          title: branding.orgName,
+          actorName: 'Notifications',
+          body:
+            i18n.language === 'fr'
+              ? 'Autorisation accordée ! Vous recevrez désormais les notifications externes du navigateur.'
+              : 'Permission granted! You will now receive external browser/OS notifications.',
+          imageUrl: BRAND_ASSETS.heroStage,
+          targetView: 'community',
+          type: 'announcement',
+        },
+        false
+      );
       return true;
     }
     setPushEnabled(false);
     if (state === 'denied') {
-      toast('Notifications blocked in browser settings', 'error');
+      toast(
+        i18n.language === 'fr'
+          ? 'Notifications bloquées. Autorisez-les dans les paramètres du navigateur (icône cadenas).'
+          : 'Notifications blocked. Allow them in your browser site settings (lock icon).',
+        'error'
+      );
     } else if (state === 'unsupported') {
-      toast('Browser does not support native push notifications', 'info');
+      toast('Browser does not support external push notifications', 'info');
     }
     return false;
-  }, [branding.orgName, toast, triggerRichPushAlert]);
+  }, [branding.orgName, i18n.language, toast, triggerRichPushAlert]);
 
   const disablePushNotifications = useCallback(() => {
     setPushEnabledPreference(false);
@@ -544,124 +601,88 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     toast('Push notifications paused', 'info');
   }, [toast]);
 
-  const sendTestPushNotification = useCallback(async () => {
-    const lang = i18n.language;
-    const cachedPosts = (readCacheStale<PostItem[]>('community_posts_v1') || []).filter((p) =>
-      Boolean(p.imageUrl || p.mediaUrls?.[0])
-    );
+  const sendTestPushNotification = useCallback(
+    async (scenarioId?: string) => {
+      const lang = i18n.language;
+      // Sync latest permission state (and request authorization if still 'default')
+      let perm = getPushPermissionState();
+      if (perm === 'default') {
+        perm = await requestPushPermission();
+        setPushPermission(perm);
+        if (perm === 'granted') {
+          setPushEnabled(true);
+        }
+      }
 
-    const fallbackScenarios: Array<{
-      title: string;
-      actorName: string;
-      body: string;
-      imageUrl: string;
-      targetView: AppView;
-      type: NotificationItem['type'];
-    }> = [
-      {
-        title: branding.orgName,
-        actorName: 'Aline Niyonzima',
-        body:
-          lang === 'fr'
-            ? 'Nouvelle photo partagée depuis la soirée Slam & Poésie à Ngozi.'
-            : lang === 'rn'
-              ? 'Ifoto nshasha yashizweko ivuye mu giteramo c’Imigani na Slam i Ngozi.'
-              : 'New photo shared from the Slam & Poetry night in Ngozi.',
-        imageUrl: BRAND_ASSETS.slamPoetry,
-        targetView: 'community',
-        type: 'announcement',
-      },
-      {
-        title: branding.orgName,
-        actorName: 'Eric Habimana',
-        body:
-          lang === 'fr'
-            ? 'Répétition générale de danse traditionnelle demain à 16h00 sur la grande scène.'
-            : lang === 'rn'
-              ? 'Imyimenyerezo y’intambo y’akaranga ejo isaha cumi (16h00) ku kibuga.'
-              : 'Full traditional dance rehearsal tomorrow at 4:00 PM on the main stage.',
-        imageUrl: BRAND_ASSETS.danceTroupe,
-        targetView: 'activities',
-        type: 'event',
-      },
-      {
-        title: branding.orgName,
-        actorName: 'Clarisse Irakoze',
-        body:
-          lang === 'fr'
-            ? 'Extrait audio enregistré au studio — dites-nous ce que vous en pensez !'
-            : lang === 'rn'
-              ? 'Amajwi mashasha yafashwe muri studio — tubwire uko mubibona!'
-              : 'Fresh audio cut recorded in the studio — tell us what you think!',
-        imageUrl: BRAND_ASSETS.musicStudio,
-        targetView: 'music',
-        type: 'comment',
-      },
-      {
-        title: branding.orgName,
-        actorName: 'Jean-Paul Bizimana',
-        body:
-          lang === 'fr'
-            ? 'Vernissage de la galerie d’arts visuels ce samedi avec tous les artistes.'
-            : lang === 'rn'
-              ? 'Iyugururwa ry’ireresi y’ubuhinga bw’amashusho kuri uyu wa gatandatu.'
-              : 'Visual arts gallery opening this Saturday with the entire collective.',
-        imageUrl: BRAND_ASSETS.artGallery,
-        targetView: 'gallery',
-        type: 'event',
-      },
-      {
-        title: branding.orgName,
-        actorName: branding.orgName,
-        body:
-          lang === 'fr'
-            ? 'Annonce officielle : découvrez les temps forts de notre dernier spectacle.'
-            : lang === 'rn'
-              ? 'Itangazo ryemewe: raba ibihe vyiza vyaranze igiteramo c’ubushize.'
-              : 'Official announcement: highlights from our latest stage performance.',
-        imageUrl: BRAND_ASSETS.heroStage,
-        targetView: 'dashboard',
-        type: 'announcement',
-      },
-    ];
+      if (scenarioId) {
+        const chosen =
+          TEST_NOTIFICATION_SCENARIOS.find((s) => s.id === scenarioId) ||
+          TEST_NOTIFICATION_SCENARIOS[0];
+        triggerRichPushAlert(buildTestAlertPayload(chosen, lang, branding.orgName), true);
+        if (perm === 'denied') {
+          toast(
+            lang === 'fr'
+              ? 'Aperçu affiché dans l’app. Autorisez les notifications dans les paramètres du navigateur pour les recevoir en externe.'
+              : 'Preview shown in-app. Allow browser notifications in site settings for external OS alerts.',
+            'info'
+          );
+        }
+        return;
+      }
 
-    const idx = testAlertIdxRef.current;
-    testAlertIdxRef.current += 1;
+      const idx = testAlertIdxRef.current;
+      testAlertIdxRef.current += 1;
 
-    if (cachedPosts.length > 0 && idx % 2 === 0) {
-      const samplePost = cachedPosts[Math.floor(idx / 2) % cachedPosts.length];
-      triggerRichPushAlert({
-        title: branding.orgName,
-        actorName: samplePost.authorName || branding.orgName,
-        body: samplePost.content?.trim()
-          ? samplePost.content.trim().slice(0, 120)
-          : fallbackScenarios[idx % fallbackScenarios.length].body,
-        imageUrl: samplePost.imageUrl || samplePost.mediaUrls?.[0] || BRAND_ASSETS.slamPoetry,
-        targetView: 'community',
-        type: 'test',
-      });
-      return;
-    }
+      const cachedPosts = (readCacheStale<PostItem[]>('community_posts_v1') || []).filter((p) =>
+        Boolean(p.imageUrl || p.mediaUrls?.[0])
+      );
+      if (cachedPosts.length > 0 && idx % 3 === 0) {
+        const samplePost = cachedPosts[Math.floor(idx / 3) % cachedPosts.length];
+        triggerRichPushAlert(
+          {
+            title: branding.orgName,
+            actorName: samplePost.authorName || branding.orgName,
+            body: samplePost.content?.trim()
+              ? samplePost.content.trim().slice(0, 120)
+              : buildTestAlertPayload(TEST_NOTIFICATION_SCENARIOS[0], lang, branding.orgName).body,
+            imageUrl: samplePost.imageUrl || samplePost.mediaUrls?.[0] || BRAND_ASSETS.slamPoetry,
+            targetView: 'community',
+            type: 'test',
+            durationMs: 6500,
+          },
+          true
+        );
+        return;
+      }
 
-    const scenario = fallbackScenarios[idx % fallbackScenarios.length];
-    triggerRichPushAlert({
-      title: scenario.title,
-      actorName: scenario.actorName,
-      body: scenario.body,
-      imageUrl: scenario.imageUrl,
-      targetView: scenario.targetView,
-      type: scenario.type,
-    });
-  }, [branding.orgName, i18n.language, triggerRichPushAlert]);
+      const scenario = TEST_NOTIFICATION_SCENARIOS[idx % TEST_NOTIFICATION_SCENARIOS.length];
+      triggerRichPushAlert(buildTestAlertPayload(scenario, lang, branding.orgName), true);
+    },
+    [branding.orgName, i18n.language, toast, triggerRichPushAlert]
+  );
 
-  // Listen for notification click deep-links
+  // Listen for notification click deep-links (Window + Service Worker messages)
   useEffect(() => {
     const onNavigate = (event: Event) => {
       const view = (event as CustomEvent<string>).detail as AppView | undefined;
       if (view) setActiveView(view);
     };
+    const onSwMessage = (event: MessageEvent) => {
+      const data = event.data as { type?: string; targetView?: AppView } | undefined;
+      if (data?.type === 'UMURUNDI_NAVIGATE' && data.targetView) {
+        setActiveView(data.targetView);
+      }
+    };
     window.addEventListener('umurundi:navigate', onNavigate);
-    return () => window.removeEventListener('umurundi:navigate', onNavigate);
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.addEventListener('message', onSwMessage);
+    }
+    return () => {
+      window.removeEventListener('umurundi:navigate', onNavigate);
+      if ('serviceWorker' in navigator) {
+        navigator.serviceWorker.removeEventListener('message', onSwMessage);
+      }
+    };
   }, []);
 
   // Derived real-time RBAC state
@@ -733,8 +754,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const isAdmin =
     !isSuspended &&
     (isSuperAdmin ||
-      hasAnyRole(['admin', 'president']) ||
+      hasAnyRole(['admin', 'president', 'vice_president', 'secretary_general']) ||
       canAny(['users.read', 'roles.manage', 'audit.read']));
+
+  const dashboardPersona = useMemo(
+    () => getDashboardPersona(userRoles, Boolean(user), isSuspended),
+    [userRoles, user, isSuspended]
+  );
 
   // Offline UX cache hygiene: store only current authorized snapshot; wipe on sign-out/suspension
   useEffect(() => {
@@ -834,10 +860,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       notifsInitializedRef.current = false;
       return;
     }
+    if (isQuotaExceededRecently()) return;
     const q = query(
       collection(db, 'notifications'),
       where('recipientUid', '==', user.uid),
-      limit(30)
+      limit(25)
     );
     const unsub = onSnapshot(
       q,
@@ -858,7 +885,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             if (!seenNotifIdsRef.current.has(n.id)) {
               seenNotifIdsRef.current.add(n.id);
               if (!n.isRead) {
-                const resolvedImage = resolveNotificationMedia(n, branding.logoUrl);
+                const resolvedImage = resolveNotificationMedia(n, brandingLogoRef.current);
                 triggerRichPushAlert({
                   title: n.title,
                   actorName: n.actorName,
@@ -879,7 +906,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
     );
     return unsub;
-  }, [authReady, user, branding.logoUrl, triggerRichPushAlert]);
+  }, [authReady, user, triggerRichPushAlert]);
 
   // Real-time listener on user_roles/{uid} & members/{uid} so role/suspension updates reflect instantly
   useEffect(() => {
@@ -998,19 +1025,19 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             ? firebaseUser.photoURL
             : BRAND_ASSETS.logo;
         const code = `UAT-2027-${firebaseUser.uid.slice(0, 5).toUpperCase()}`;
-        const initialRole = superAdminBootstrap ? 'super_admin' : 'visitor';
+        const initialRole = superAdminBootstrap ? 'super_admin' : 'user';
         const newMember = {
           uid: firebaseUser.uid,
-          displayName: firebaseUser.displayName || 'Umurundi Visitor',
+          displayName: firebaseUser.displayName || 'Umurundi User',
           memberCode: code,
           role: initialRole,
           roleSlugs: [initialRole],
-          status: superAdminBootstrap ? 'active' : 'pending',
+          status: 'active',
           department: superAdminBootstrap ? 'Administration' : 'Slam & Poetry',
           discipline: superAdminBootstrap ? 'Performing arts' : 'Slam',
           bio: superAdminBootstrap
             ? 'Platform Super Administrator for UMURUNDI ART TEAM.'
-            : 'Registered visitor awaiting membership approval.',
+            : 'Registered community member account. Apply anytime for official artist or member status.',
           photoUrl: safePhoto,
           isArtist: superAdminBootstrap,
           isFeatured: superAdminBootstrap,
@@ -1202,14 +1229,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           displayName: cleanName,
           username: cleanUsername,
           memberCode: code,
-          role: 'visitor',
-          roleSlugs: ['visitor'],
-          status: 'pending',
+          role: 'user',
+          roleSlugs: ['user'],
+          status: 'active',
           department: 'Slam & Poetry',
           discipline: payload.discipline || 'Slam',
-          bio: (payload.bio || 'New community member awaiting membership approval.').slice(0, 600),
+          bio: (payload.bio || 'Authenticated community user. Apply anytime for official membership.').slice(0, 600),
           photoUrl: payload.photoUrl || BRAND_ASSETS.logo,
-          isArtist: true,
+          isArtist: false,
           isFeatured: false,
           joinedDate: new Date().toISOString().slice(0, 10),
           lastLoginAt: serverTimestamp(),
@@ -1268,13 +1295,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setComposerPreset(null);
   }, []);
 
-  const openAuthModal = useCallback((tab: 'signin' | 'register' | 'reset' = 'signin') => {
+  const openAuthModal = useCallback((tab: 'signin' | 'register' | 'reset' = 'signin', reason = '') => {
     setAuthModalTab(tab);
+    setAuthModalReason(reason);
     setAuthModalOpen(true);
   }, []);
 
   const closeAuthModal = useCallback(() => {
     setAuthModalOpen(false);
+    setAuthModalReason('');
   }, []);
 
   const signOutUser = useCallback(async () => {
@@ -1299,7 +1328,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setLightboxTitle('');
   }, []);
 
-  const unreadCount = notifications.filter((n) => !n.isRead).length;
+  const unreadCount =
+    notifications.filter((n) => !n.isRead).length +
+    simulatedNotifications.filter((n) => !n.isRead).length;
+  const activePushAlert = activePushAlerts[0] || null;
 
   return (
     <AppContext.Provider
@@ -1311,6 +1343,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         isAdmin,
         isSuperAdmin,
         isSuspended,
+        dashboardPersona,
         roles,
         userRoles,
         effectivePermissions,
@@ -1324,12 +1357,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         branding,
         refreshBranding,
         notifications,
+        simulatedNotifications,
+        markSimulatedNotificationsRead,
+        clearSimulatedNotifications,
         unreadCount,
         pushPermission,
         pushEnabled,
         pushSoundEnabled,
+        pushVolume,
+        setPushVolumeValue,
         togglePushSound,
         activePushAlert,
+        activePushAlerts,
         dismissPushAlert,
         enablePushNotifications,
         disablePushNotifications,
@@ -1371,6 +1410,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         closeComposer,
         authModalOpen,
         authModalTab,
+        authModalReason,
         openAuthModal,
         closeAuthModal,
       }}

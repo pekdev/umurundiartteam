@@ -46,6 +46,7 @@ import {
   markQuotaExceeded,
   readCacheStale,
 } from '../../lib/readCache';
+import { notifyLocalRecordDeleted } from '../../lib/sqliteDb';
 import type { MemberPublic, PostItem, PostVisibility } from '../../lib/types';
 import { MediaImage } from '../MediaImage';
 import { Modal } from '../Modal';
@@ -333,6 +334,7 @@ export function UserProfile({ member, compact = false }: UserProfileProps) {
     setBusyDeleteId(postId);
     try {
       await deleteDoc(doc(db, 'posts', postId));
+      void notifyLocalRecordDeleted('posts', postId);
       setPosts((prev) => prev.filter((p) => p.id !== postId));
       setConfirmDeleteId(null);
       setSelectedPostIds((prev) => {
@@ -495,6 +497,7 @@ export function UserProfile({ member, compact = false }: UserProfileProps) {
       }
 
       if (deletedSet.size > 0) {
+        void notifyLocalRecordDeleted('posts', Array.from(deletedSet));
         setPosts((prev) => prev.filter((p) => !deletedSet.has(p.id)));
       }
 
@@ -541,6 +544,7 @@ export function UserProfile({ member, compact = false }: UserProfileProps) {
       }
 
       if (deletedSet.size > 0) {
+        void notifyLocalRecordDeleted('posts', Array.from(deletedSet));
         setPosts((prev) => prev.filter((p) => !deletedSet.has(p.id)));
       }
       setSelectedPostIds(new Set());

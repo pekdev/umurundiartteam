@@ -5,12 +5,20 @@ export type SystemRoleSlug =
   | 'admin'
   | 'president'
   | 'vice_president'
+  | 'secretary_general'
   | 'secretary'
   | 'treasurer'
   | 'communication_manager'
+  | 'artistic_director'
   | 'artistic_manager'
+  | 'studio_manager'
+  | 'event_manager'
+  | 'department_manager'
   | 'commission_leader'
+  | 'moderator'
   | 'member'
+  | 'artist'
+  | 'user'
   | 'visitor';
 
 // Allows both built-in system roles and dynamically created custom role slugs
@@ -385,7 +393,12 @@ export interface MessageItem {
   recipientUid: string;
   text: string;
   visibility: 'channel' | 'direct';
+  replyToId?: string;
+  replyToSender?: string;
+  replyToText?: string;
+  imageUrl?: string;
   createdAt?: Timestamp;
+  editedAt?: Timestamp;
 }
 
 export interface OfflineDraftPost {
@@ -415,6 +428,48 @@ export interface BrandingSettings {
   updatedAt?: Timestamp;
 }
 
+export interface AboutPhilosophyItem {
+  title: string;
+  description: string;
+}
+
+export interface AboutShowcaseItem {
+  label: string;
+  category: string;
+  imageUrl: string;
+  caption?: string;
+}
+
+export interface AboutSettings {
+  orgName: string;
+  locationLabel: string;
+  tagline: string;
+  heroImageUrl: string;
+  logoUrl: string;
+  missionTitle: string;
+  missionBody: string;
+  philosophyTitle: string;
+  philosophyItems: AboutPhilosophyItem[];
+  showcaseItems: AboutShowcaseItem[];
+  footerNote: string;
+  updatedBy: string;
+  updatedAt?: Timestamp;
+}
+
+export interface AboutMember {
+  id: string;
+  fullName: string;
+  roleTitle: string;
+  department: string;
+  bio: string;
+  photoUrl: string;
+  contactInfo: string;
+  displayOrder: number;
+  createdBy: string;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
 export interface NotificationItem {
   id: string;
   recipientUid: string;
@@ -432,7 +487,11 @@ export interface NotificationItem {
     | 'announcement'
     | 'role_change'
     | 'account_status'
-    | 'permissions';
+    | 'permissions'
+    | 'task_assigned'
+    | 'content_approved'
+    | 'content_rejected'
+    | 'emergency';
   title: string;
   body: string;
   targetView: string;

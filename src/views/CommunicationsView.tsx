@@ -17,6 +17,7 @@ import { Modal } from '../components/Modal';
 import { useApp } from '../context/AppContext';
 import { BRAND_ASSETS, MEDIA_PRESETS } from '../lib/assets';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
+import { notifyLocalRecordDeleted } from '../lib/sqliteDb';
 import type { AnnouncementItem } from '../lib/types';
 
 export function CommunicationsView() {
@@ -88,6 +89,7 @@ export function CommunicationsView() {
   const handleDelete = async (id: string) => {
     try {
       await deleteDoc(doc(db, 'announcements', id));
+      void notifyLocalRecordDeleted('announcements', id);
       toast('Announcement removed', 'info');
       await load();
     } catch (error) {

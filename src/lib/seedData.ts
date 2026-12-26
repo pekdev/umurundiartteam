@@ -1,15 +1,23 @@
-import { doc, serverTimestamp, writeBatch } from 'firebase/firestore';
+import { doc, getDoc, serverTimestamp, writeBatch } from 'firebase/firestore';
 import { BRAND_ASSETS } from './assets';
 import { db, handleFirestoreError, OperationType } from './firebase';
+import { isQuotaExceededError, markQuotaExceeded } from './readCache';
+
+export interface SeedResult {
+  created: number;
+  skipped: number;
+  quotaExceeded?: boolean;
+}
 
 /**
  * Explicitly invoked by an authorized administrator from the Admin panel
  * to populate realistic Burundian club records once. Never runs on mount.
+ * Safe to re-run: strips `id` fields from payloads and skips existing docs.
  */
-export async function seedClubSampleData(adminUid: string, adminName: string): Promise<void> {
+export async function seedClubSampleData(adminUid: string, adminName: string): Promise<SeedResult> {
   try {
-    const batch = writeBatch(db);
     const now = serverTimestamp();
+    const entries: Array<{ path: [string, string]; data: Record<string, unknown> }> = [];
 
     // Sample Public Members (Artists & Leads)
     const sampleMembers = [
@@ -72,7 +80,7 @@ export async function seedClubSampleData(adminUid: string, adminName: string): P
     ];
 
     for (const m of sampleMembers) {
-      batch.set(doc(db, 'members', m.uid), { ...m, createdAt: now, updatedAt: now });
+      entries.push({ path: ['members', m.uid], data: { ...m, createdAt: now, updatedAt: now } });
     }
 
     // Sample Posts
@@ -126,8 +134,8 @@ export async function seedClubSampleData(adminUid: string, adminName: string): P
         sharesCount: 0,
       },
     ];
-    for (const p of posts) {
-      batch.set(doc(db, 'posts', p.id), { ...p, createdAt: now, updatedAt: now });
+    for (const { id, ...postData } of posts) {
+      entries.push({ path: ['posts', id], data: { ...postData, createdAt: now, updatedAt: now } });
     }
 
     // Sample Events & Meetings
@@ -184,8 +192,8 @@ export async function seedClubSampleData(adminUid: string, adminName: string): P
         createdBy: adminUid,
       },
     ];
-    for (const e of events) {
-      batch.set(doc(db, 'events', e.id), { ...e, createdAt: now, updatedAt: now });
+    for (const { id, ...eventData } of events) {
+      entries.push({ path: ['events', id], data: { ...eventData, createdAt: now, updatedAt: now } });
     }
 
     // Sample Projects & Music Production
@@ -221,8 +229,8 @@ export async function seedClubSampleData(adminUid: string, adminName: string): P
         createdBy: adminUid,
       },
     ];
-    for (const pr of projects) {
-      batch.set(doc(db, 'projects', pr.id), { ...pr, createdAt: now, updatedAt: now });
+    for (const { id, ...projectData } of projects) {
+      entries.push({ path: ['projects', id], data: { ...projectData, createdAt: now, updatedAt: now } });
     }
 
     // Sample Announcements & News
@@ -250,8 +258,11 @@ export async function seedClubSampleData(adminUid: string, adminName: string): P
         audience: 'public',
       },
     ];
-    for (const a of announcements) {
-      batch.set(doc(db, 'announcements', a.id), { ...a, createdAt: now, updatedAt: now });
+    for (const { id, ...announcementData } of announcements) {
+      entries.push({
+        path: ['announcements', id],
+        data: { ...announcementData, createdAt: now, updatedAt: now },
+      });
     }
 
     // Sample Finances (Admin only)
@@ -287,8 +298,8 @@ export async function seedClubSampleData(adminUid: string, adminName: string): P
         recordedBy: adminUid,
       },
     ];
-    for (const f of finances) {
-      batch.set(doc(db, 'finances', f.id), { ...f, createdAt: now });
+    for (const { id, ...financeData } of finances) {
+      entries.push({ path: ['finances', id], data: { ...financeData, createdAt: now } });
     }
 
     // Sample Partners
@@ -310,8 +321,8 @@ export async function seedClubSampleData(adminUid: string, adminName: string): P
         createdBy: adminUid,
       },
     ];
-    for (const pt of partners) {
-      batch.set(doc(db, 'partners', pt.id), { ...pt, createdAt: now });
+    for (const { id, ...partnerData } of partners) {
+      entries.push({ path: ['partners', id], data: { ...partnerData, createdAt: now } });
     }
 
     // Sample Gallery Items
@@ -367,38 +378,71 @@ export async function seedClubSampleData(adminUid: string, adminName: string): P
         uploadedBy: adminUid,
       },
     ];
-    for (const g of galleryItems) {
-      batch.set(doc(db, 'gallery', g.id), { ...g, createdAt: now });
+    for (const { id, ...galleryData } of galleryItems) {
+      entries.push({ path: ['gallery', id], data: { ...galleryData, createdAt: now } });
     }
 
     // Sample Document
-    batch.set(doc(db, 'documents', 'doc-club-charter'), {
-      title: 'UMURUNDI ART TEAM Official Charter 2027',
-      category: 'Governance',
-      summary: 'Core values, membership rules, commission mandates, and artistic code of conduct.',
-      fileType: 'PDF',
-      fileUrl: '',
-      uploadedByName: adminName,
-      uploadedBy: adminUid,
-      createdAt: now,
+    entries.push({
+      path: ['documents', 'doc-club-charter'],
+      data: {
+        title: 'UMURUNDI ART TEAM Official Charter 2027',
+        category: 'Governance',
+        summary: 'Core values, membership rules, commission mandates, and artistic code of conduct.',
+        fileType: 'PDF',
+        fileUrl: '',
+        uploadedByName: adminName,
+        uploadedBy: adminUid,
+        createdAt: now,
+      },
     });
 
     // Sample Task
-    batch.set(doc(db, 'tasks', 'tsk-festival-stage'), {
-      title: 'Confirm lighting plot for Tanganyika Festival',
-      department: 'Digital Content',
-      assigneeName: 'Eric Habimana',
-      assigneeUid: 'member-eric-h',
-      priority: 'high',
-      status: 'in_progress',
-      dueDate: '2027-01-12',
-      createdBy: adminUid,
-      createdAt: now,
-      updatedAt: now,
+    entries.push({
+      path: ['tasks', 'tsk-festival-stage'],
+      data: {
+        title: 'Confirm lighting plot for Tanganyika Festival',
+        department: 'Digital Content',
+        assigneeName: 'Eric Habimana',
+        assigneeUid: 'member-eric-h',
+        priority: 'high',
+        status: 'in_progress',
+        dueDate: '2027-01-12',
+        createdBy: adminUid,
+        createdAt: now,
+        updatedAt: now,
+      },
     });
 
-    await batch.commit();
+    const snapshots = await Promise.all(
+      entries.map(({ path: [col, docId] }) => getDoc(doc(db, col, docId)))
+    );
+
+    const batch = writeBatch(db);
+    let created = 0;
+    let skipped = 0;
+
+    entries.forEach((entry, index) => {
+      if (snapshots[index].exists()) {
+        skipped += 1;
+        return;
+      }
+      const [col, docId] = entry.path;
+      batch.set(doc(db, col, docId), entry.data);
+      created += 1;
+    });
+
+    if (created > 0) {
+      await batch.commit();
+    }
+
+    return { created, skipped };
   } catch (error) {
+    if (isQuotaExceededError(error)) {
+      markQuotaExceeded();
+      return { created: 0, skipped: 0, quotaExceeded: true };
+    }
     handleFirestoreError(error, OperationType.WRITE, 'batch-seed');
+    return { created: 0, skipped: 0 };
   }
 }

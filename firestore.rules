@@ -56,17 +56,24 @@ service cloud.firestore {
       );
     }
 
+    function isAuthenticatedUser() {
+      return isVerified() && (
+        !exists(/databases/$(database)/documents/members/$(request.auth.uid)) ||
+        get(/databases/$(database)/documents/members/$(request.auth.uid)).data.status != 'suspended'
+      );
+    }
+
     function isApprovedMember() {
       return isAdmin() || (
         isVerified() &&
         exists(/databases/$(database)/documents/members/$(request.auth.uid)) &&
         get(/databases/$(database)/documents/members/$(request.auth.uid)).data.status == 'active' &&
-        get(/databases/$(database)/documents/members/$(request.auth.uid)).data.role != 'visitor'
+        !(get(/databases/$(database)/documents/members/$(request.auth.uid)).data.role in ['visitor', 'user'])
       );
     }
 
     function canManageUsers() {
-      return hasRoleAny(['super_admin', 'admin', 'president']);
+      return hasRoleAny(['super_admin', 'admin', 'president', 'secretary_general', 'secretary']);
     }
 
     function canAccessFinances() {
@@ -82,11 +89,19 @@ service cloud.firestore {
     }
 
     function canManageEvents() {
-      return hasRoleAny(['super_admin', 'admin', 'president', 'vice_president', 'secretary', 'artistic_manager', 'commission_leader']);
+      return hasRoleAny([
+        'super_admin', 'admin', 'president', 'vice_president',
+        'secretary_general', 'secretary',
+        'artistic_director', 'artistic_manager',
+        'event_manager', 'department_manager', 'commission_leader'
+      ]);
     }
 
     function canModerateContent() {
-      return hasRoleAny(['super_admin', 'admin', 'communication_manager', 'president']);
+      return hasRoleAny([
+        'super_admin', 'admin', 'communication_manager',
+        'president', 'moderator', 'artistic_director', 'artistic_manager'
+      ]);
     }
 
     function isValidId(id) {
@@ -472,7 +487,8 @@ service cloud.firestore {
         ]) &&
         data.keys().hasOnly([
           'channel', 'senderUid', 'senderName', 'recipientUid',
-          'text', 'visibility', 'createdAt'
+          'text', 'visibility', 'replyToId', 'replyToSender',
+          'replyToText', 'imageUrl', 'createdAt', 'editedAt'
         ]) &&
         isValidString(data.channel, 1, 120) &&
         isValidId(data.senderUid) &&
@@ -480,6 +496,11 @@ service cloud.firestore {
         isValidString(data.recipientUid, 0, 128) &&
         isValidString(data.text, 1, 1200) &&
         data.visibility in ['channel', 'direct'] &&
+        (!('replyToId' in data) || isValidString(data.replyToId, 0, 128)) &&
+        (!('replyToSender' in data) || isValidString(data.replyToSender, 0, 100)) &&
+        (!('replyToText' in data) || isValidString(data.replyToText, 0, 220)) &&
+        (!('imageUrl' in data) || data.imageUrl == '' || isValidUrl(data.imageUrl)) &&
+        (!('editedAt' in data) || data.editedAt is timestamp) &&
         data.createdAt is timestamp;
     }
 
@@ -490,6 +511,53 @@ service cloud.firestore {
         isValidString(data.tagline, 0, 160) &&
         isValidUrl(data.logoUrl) &&
         isValidId(data.updatedBy) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAboutSettings(data) {
+      return data.keys().hasAll([
+          'orgName', 'locationLabel', 'tagline', 'heroImageUrl', 'logoUrl',
+          'missionTitle', 'missionBody', 'philosophyTitle', 'philosophyItems',
+          'showcaseItems', 'footerNote', 'updatedBy', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'orgName', 'locationLabel', 'tagline', 'heroImageUrl', 'logoUrl',
+          'missionTitle', 'missionBody', 'philosophyTitle', 'philosophyItems',
+          'showcaseItems', 'footerNote', 'updatedBy', 'updatedAt'
+        ]) &&
+        isValidString(data.orgName, 2, 120) &&
+        isValidString(data.locationLabel, 0, 140) &&
+        isValidString(data.tagline, 0, 220) &&
+        isValidUrl(data.heroImageUrl) &&
+        isValidUrl(data.logoUrl) &&
+        isValidString(data.missionTitle, 2, 100) &&
+        isValidString(data.missionBody, 0, 4000) &&
+        isValidString(data.philosophyTitle, 2, 100) &&
+        data.philosophyItems is list && data.philosophyItems.size() <= 12 &&
+        data.showcaseItems is list && data.showcaseItems.size() <= 8 &&
+        isValidString(data.footerNote, 0, 220) &&
+        isValidId(data.updatedBy) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAboutMember(data) {
+      return data.keys().hasAll([
+          'fullName', 'roleTitle', 'department', 'bio', 'photoUrl',
+          'contactInfo', 'displayOrder', 'createdBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'fullName', 'roleTitle', 'department', 'bio', 'photoUrl',
+          'contactInfo', 'displayOrder', 'createdBy', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidString(data.fullName, 2, 120) &&
+        isValidString(data.roleTitle, 1, 100) &&
+        isValidString(data.department, 0, 80) &&
+        isValidString(data.bio, 0, 800) &&
+        isValidUrl(data.photoUrl) &&
+        isValidString(data.contactInfo, 0, 160) &&
+        data.displayOrder is number && data.displayOrder >= 0 && data.displayOrder <= 10000 &&
+        isValidId(data.createdBy) &&
+        data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
 
@@ -504,7 +572,12 @@ service cloud.firestore {
         ]) &&
         isValidId(data.recipientUid) &&
         isValidString(data.actorName, 0, 100) &&
-        data.type in ['like', 'comment', 'reply', 'mention', 'follow', 'department', 'message', 'membership', 'event', 'announcement', 'role_change', 'account_status', 'permissions'] &&
+        data.type in [
+          'like', 'comment', 'reply', 'mention', 'follow', 'department',
+          'message', 'membership', 'event', 'announcement',
+          'role_change', 'account_status', 'permissions',
+          'task_assigned', 'content_approved', 'content_rejected', 'emergency'
+        ] &&
         isValidString(data.title, 1, 140) &&
         isValidString(data.body, 0, 300) &&
         isValidString(data.targetView, 0, 40) &&
@@ -830,9 +903,10 @@ service cloud.firestore {
           (isAdmin()) ||
           (isOwner(uid) &&
             incoming().uid == request.auth.uid &&
-            incoming().role in ['visitor', 'member'] &&
-            incoming().status == 'pending' &&
-            incoming().isFeatured == false)
+            incoming().isFeatured == false && (
+              (incoming().role == 'user' && incoming().status == 'active') ||
+              (incoming().role in ['visitor', 'member'] && incoming().status == 'pending')
+            ))
         );
       allow update: if isValidId(uid) && isValidMemberPublic(incoming()) &&
         incoming().uid == existing().uid &&
@@ -912,7 +986,6 @@ service cloud.firestore {
           canModerateContent()
         ));
       allow create: if isValidId(postId) && isValidPost(incoming()) &&
-        isApprovedMember() &&
         incoming().authorUid == request.auth.uid &&
         incoming().likesCount == 0 &&
         incoming().commentsCount == 0 &&
@@ -920,9 +993,9 @@ service cloud.firestore {
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
         (!('isOfficial' in incoming()) || incoming().isOfficial == false || canModerateContent()) &&
-        (!('approvalStatus' in incoming()) || incoming().approvalStatus == 'approved' || incoming().approvalStatus == 'pending' || canModerateContent());
+        (isAdmin() || canModerateContent());
       allow update: if isValidId(postId) && isValidPost(incoming()) &&
-        isApprovedMember() &&
+        isAuthenticatedUser() &&
         incoming().authorUid == existing().authorUid &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time && (
@@ -944,21 +1017,21 @@ service cloud.firestore {
         existing().authorUid == request.auth.uid || canModerateContent()
       );
 
-      // Post Likes (1 per approved member)
+      // Post Likes (1 per authenticated non-suspended user)
       match /likes/{uid} {
         allow get: if isValidId(postId) && isValidId(uid) && isVerified();
         allow list: if isValidId(postId) && isVerified();
         allow create: if isValidId(postId) && isValidId(uid) &&
           isValidPostLike(incoming()) &&
           isOwner(uid) &&
-          isApprovedMember() &&
+          isAuthenticatedUser() &&
           incoming().userUid == uid &&
           incoming().createdAt == request.time &&
           exists(/databases/$(database)/documents/posts/$(postId));
         allow delete: if isValidId(postId) && isValidId(uid) && (isOwner(uid) || isAdmin());
       }
 
-      // Post Comments (approved members only; supports nested replies & editing)
+      // Post Comments (authenticated non-suspended users; supports nested replies & editing)
       match /comments/{commentId} {
         allow get: if isValidId(postId) && isValidId(commentId) && (
           get(/databases/$(database)/documents/posts/$(postId)).data.visibility == 'public' || isVerified()
@@ -968,7 +1041,7 @@ service cloud.firestore {
         );
         allow create: if isValidId(postId) && isValidId(commentId) &&
           isValidPostComment(incoming()) &&
-          isApprovedMember() &&
+          isAuthenticatedUser() &&
           incoming().authorUid == request.auth.uid &&
           incoming().createdAt == request.time &&
           exists(/databases/$(database)/documents/posts/$(postId));
@@ -1076,24 +1149,15 @@ service cloud.firestore {
       allow get: if isValidId(projectId) && isVerified();
       allow list: if isVerified();
       allow create: if isValidId(projectId) && isValidProject(incoming()) &&
-        isVerified() &&
+        isAdmin() &&
         incoming().createdBy == request.auth.uid &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
       allow update: if isValidId(projectId) && isValidProject(incoming()) &&
-        isVerified() &&
+        isAdmin() &&
         incoming().createdBy == existing().createdBy &&
         incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time && (
-          isAdmin() ||
-          (existing().createdBy == request.auth.uid &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'title', 'department', 'description', 'leaderName', 'artistName',
-              'budgetFbu', 'progress', 'deadline', 'status', 'coverUrl', 'updatedAt'
-            ])) ||
-          (existing().status != 'completed' &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['progress', 'status', 'updatedAt']))
-        );
+        incoming().updatedAt == request.time;
       allow delete: if isValidId(projectId) && isAdmin();
     }
 
@@ -1174,15 +1238,15 @@ service cloud.firestore {
       allow get: if isValidId(mediaId);
       allow list: if true;
       allow create: if isValidId(mediaId) && isValidGalleryItem(incoming()) &&
-        isVerified() &&
+        isAdmin() &&
         incoming().uploadedBy == request.auth.uid &&
         incoming().createdAt == request.time;
       allow update: if isValidId(mediaId) && isValidGalleryItem(incoming()) &&
-        (isAdmin() || (isVerified() && existing().uploadedBy == request.auth.uid)) &&
+        isAdmin() &&
         incoming().uploadedBy == existing().uploadedBy &&
         incoming().createdAt == existing().createdAt &&
         incoming().diff(existing()).affectedKeys().hasOnly(['title', 'album', 'category', 'caption', 'mediaUrl']);
-      allow delete: if isValidId(mediaId) && (isAdmin() || (isVerified() && existing().uploadedBy == request.auth.uid));
+      allow delete: if isValidId(mediaId) && isAdmin();
     }
 
     // Tasks & Commissions
@@ -1228,20 +1292,49 @@ service cloud.firestore {
         isApprovedMember() &&
         incoming().senderUid == request.auth.uid &&
         incoming().createdAt == request.time;
+      allow update: if isValidId(msgId) && isValidMessage(incoming()) &&
+        isVerified() &&
+        existing().senderUid == request.auth.uid &&
+        incoming().senderUid == existing().senderUid &&
+        incoming().channel == existing().channel &&
+        incoming().recipientUid == existing().recipientUid &&
+        incoming().visibility == existing().visibility &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['text', 'editedAt']) &&
+        incoming().editedAt == request.time;
       allow delete: if isValidId(msgId) && isVerified() && (
         existing().senderUid == request.auth.uid || isAdmin()
       );
     }
 
-    // Organization Branding Settings (public read, admin write)
+    // Organization Branding & About Us Settings (public read, admin write)
     match /settings/{settingId} {
-      allow get: if isValidId(settingId) && settingId == 'branding';
-      allow create, update: if isValidId(settingId) && settingId == 'branding' &&
-        isValidBranding(incoming()) &&
-        isAdmin() &&
+      allow get: if isValidId(settingId) && settingId in ['branding', 'about'];
+      allow create, update: if isValidId(settingId) && isAdmin() &&
         incoming().updatedBy == request.auth.uid &&
-        incoming().updatedAt == request.time;
+        incoming().updatedAt == request.time && (
+          (settingId == 'branding' && isValidBranding(incoming())) ||
+          (settingId == 'about' && isValidAboutSettings(incoming()))
+        );
       allow delete: if isValidId(settingId) && isSuperAdminEmail();
+    }
+
+    // Manually curated About Us Team / Committee Members (public read, admin CRUD)
+    match /about_members/{memberId} {
+      allow get, list: if true;
+      allow create: if isValidId(memberId) &&
+        isValidAboutMember(incoming()) &&
+        isAdmin() &&
+        incoming().createdBy == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(memberId) &&
+        isValidAboutMember(incoming()) &&
+        isAdmin() &&
+        incoming().createdBy == existing().createdBy &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+      allow delete: if isValidId(memberId) && isAdmin();
     }
 
     // User Notifications

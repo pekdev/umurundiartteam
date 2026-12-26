@@ -37,6 +37,7 @@ import {
   readCacheStale,
 } from '../lib/readCache';
 import { getRoleDisplayName, PERMISSION_CATALOG } from '../lib/rbac';
+import { clearSqliteLocalData } from '../lib/sqliteDb';
 import { DEPARTMENTS, DISCIPLINES, type PostItem } from '../lib/types';
 
 export function ProfileSettingsView() {
@@ -61,6 +62,8 @@ export function ProfileSettingsView() {
     pushPermission,
     pushEnabled,
     pushSoundEnabled,
+    pushVolume,
+    setPushVolumeValue,
     togglePushSound,
     enablePushNotifications,
     disablePushNotifications,
@@ -275,10 +278,11 @@ export function ProfileSettingsView() {
 
   const handleClearLocalCache = () => {
     const removed = clearAppCache();
+    void clearSqliteLocalData();
     toast(
       isFr
-        ? `Cache local vidé (${removed} élément${removed > 1 ? 's' : ''}).`
-        : `Local cache cleared (${removed} item${removed > 1 ? 's' : ''}).`,
+        ? `Cache local et base SQLite vidés (${removed} élément${removed > 1 ? 's' : ''}).`
+        : `Local cache and SQLite cleared (${removed} item${removed > 1 ? 's' : ''}).`,
       'success'
     );
   };
@@ -443,7 +447,7 @@ export function ProfileSettingsView() {
                   <BellOff className="w-4 h-4 text-neutral-400 shrink-0" />
                 )}
                 <span className="text-sm text-neutral-600 dark:text-neutral-300 truncate">
-                  {isFr ? 'Notifications Push' : 'Push Notifications'}
+                  {isFr ? 'Notifications externes' : 'External Notifications'}
                 </span>
               </div>
               <div className="flex items-center gap-1.5 shrink-0">
@@ -464,16 +468,16 @@ export function ProfileSettingsView() {
                     className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
                       pushEnabled
                         ? 'border-[#168447]/40 bg-[#168447]/10 text-[#168447] dark:text-[#44B878]'
-                        : 'border-neutral-300 dark:border-neutral-700'
+                        : 'border-[#25D366]/60 bg-[#25D366]/10 text-[#168447] dark:text-[#25D366]'
                     }`}
                   >
                     {pushEnabled
                       ? isFr
-                        ? 'Activé'
-                        : 'Enabled'
+                        ? 'Autorisées'
+                        : 'Authorized'
                       : isFr
-                        ? 'Activer'
-                        : 'Enable'}
+                        ? 'Autoriser'
+                        : 'Authorize'}
                   </button>
                 )}
                 <button
@@ -486,28 +490,47 @@ export function ProfileSettingsView() {
                 </button>
               </div>
             </div>
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 min-w-0">
-                {pushSoundEnabled ? (
-                  <Volume2 className="w-4 h-4 text-[#25D366] shrink-0" />
-                ) : (
-                  <VolumeX className="w-4 h-4 text-neutral-400 shrink-0" />
-                )}
-                <span className="text-sm text-neutral-600 dark:text-neutral-300 truncate">
-                  {isFr ? 'Son notification (WhatsApp)' : 'Notification Sound'}
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  {pushSoundEnabled ? (
+                    <Volume2 className="w-4 h-4 text-[#25D366] shrink-0" />
+                  ) : (
+                    <VolumeX className="w-4 h-4 text-neutral-400 shrink-0" />
+                  )}
+                  <span className="text-sm text-neutral-600 dark:text-neutral-300 truncate">
+                    {isFr ? 'Son notification' : 'Notification Sound'}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={togglePushSound}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
+                    pushSoundEnabled
+                      ? 'border-[#25D366]/50 bg-[#25D366]/10 text-[#168447] dark:text-[#25D366]'
+                      : 'border-neutral-300 dark:border-neutral-700 text-neutral-500'
+                  }`}
+                >
+                  {pushSoundEnabled ? (isFr ? 'Activé' : 'ON') : isFr ? 'Muet' : 'OFF'}
+                </button>
+              </div>
+              <div className="flex items-center gap-2.5">
+                <span className="text-xs text-neutral-500 shrink-0">
+                  {isFr ? 'Volume' : 'Volume'}
+                </span>
+                <input
+                  type="range"
+                  min={0}
+                  max={100}
+                  value={Math.round(pushVolume * 100)}
+                  onChange={(e) => setPushVolumeValue(Number(e.target.value) / 100)}
+                  aria-label="Notification alert volume"
+                  className="flex-1 accent-[#25D366] h-1.5 cursor-pointer"
+                />
+                <span className="font-mono text-xs text-neutral-500 w-9 text-right tabular-nums">
+                  {Math.round(pushVolume * 100)}%
                 </span>
               </div>
-              <button
-                type="button"
-                onClick={togglePushSound}
-                className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
-                  pushSoundEnabled
-                    ? 'border-[#25D366]/50 bg-[#25D366]/10 text-[#168447] dark:text-[#25D366]'
-                    : 'border-neutral-300 dark:border-neutral-700 text-neutral-500'
-                }`}
-              >
-                {pushSoundEnabled ? (isFr ? 'Activé' : 'ON') : isFr ? 'Muet' : 'OFF'}
-              </button>
             </div>
             <div className="grid grid-cols-2 gap-2 pt-1 border-t border-neutral-100 dark:border-[#1E2125]">
               <button

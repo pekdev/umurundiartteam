@@ -98,6 +98,7 @@ export function CreatePost({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const submittingRef = useRef(false);
   const canModerate = can('posts.moderate');
+  const canPublishDirect = can('posts.create');
   const canAttachDoc = can('documents.create') || can('posts.moderate') || can('communications.create');
 
   const [postType, setPostType] = useState<PostType>('post');
@@ -308,7 +309,8 @@ export function CreatePost({
       } else {
         const isOfficial = (category === 'Official' || postType === 'announcement') && canModerate;
         const needsApproval =
-          (category === 'Official' || category === 'Announcement') && !canModerate;
+          !canPublishDirect ||
+          ((category === 'Official' || category === 'Announcement') && !canModerate);
         const authorName = profile?.displayName || user.displayName || 'Umurundi Member';
         const ref = await addDoc(collection(db, 'posts'), {
           ...payload,
@@ -352,9 +354,13 @@ export function CreatePost({
         }
 
         toast(
-          needsApproval
-            ? 'Submitted! Pending moderation for Official status.'
-            : 'Published to News Feed',
+          !canPublishDirect
+            ? isFr
+              ? 'Contenu soumis ! En attente de validation par la modération.'
+              : 'Submitted! Your post is pending moderation review.'
+            : needsApproval
+              ? 'Submitted! Pending moderation for Official status.'
+              : 'Published to News Feed',
           'success'
         );
         onSaved?.(ref.id);

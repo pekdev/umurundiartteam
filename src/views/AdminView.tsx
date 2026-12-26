@@ -14,6 +14,7 @@ import {
 } from 'firebase/firestore';
 import {
   BadgeCheck,
+  BellRing,
   CheckCircle2,
   ClipboardList,
   Database,
@@ -21,6 +22,7 @@ import {
   Heart,
   History,
   Lock,
+  Play,
   RotateCcw,
   Search,
   ShieldCheck,
@@ -28,6 +30,8 @@ import {
   Trash2,
   Upload,
   Users,
+  Volume2,
+  VolumeX,
   XCircle,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
@@ -36,7 +40,10 @@ import { BRAND_ASSETS } from '../lib/assets';
 import { logAccountStatusHistory, logAdminAction, pushNotification } from '../lib/audit';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import { compressImageFile } from '../lib/mediaUpload';
+import { TEST_NOTIFICATION_SCENARIOS } from '../lib/pushNotifications';
+import { isQuotaExceededError, isQuotaExceededRecently, markQuotaExceeded } from '../lib/readCache';
 import { seedClubSampleData } from '../lib/seedData';
+import { notifyLocalRecordDeleted } from '../lib/sqliteDb';
 import type {
   AccountStatusHistoryItem,
   AuditLogItem,
@@ -72,6 +79,12 @@ export function AdminView() {
     canAny,
     branding,
     refreshBranding,
+    language,
+    pushSoundEnabled,
+    pushVolume,
+    setPushVolumeValue,
+    togglePushSound,
+    sendTestPushNotification,
     toast,
     setActiveView,
   } = useApp();
@@ -97,6 +110,8 @@ export function AdminView() {
   const canAudit = can('audit.read');
   const canBranding = can('settings.manage');
   const canModerate = canAny(['posts.moderate', 'posts.delete_any']);
+  const canTestNotifications = isSuperAdmin || canAny(['notifications.send', 'settings.manage']);
+  const langKey: 'en' | 'fr' | 'rn' = language === 'fr' ? 'fr' : language === 'rn' ? 'rn' : 'en';
 
   const [tab, setTab] = useState<AdminTab>('overview');
   const [counts, setCounts] = useState({ members: 0, posts: 0, events: 0, requests: 0 });
@@ -122,7 +137,7 @@ export function AdminView() {
   }, [branding.orgName, branding.tagline, branding.logoUrl]);
 
   const load = async () => {
-    if (!hasAdminAccess) return;
+    if (!hasAdminAccess || isQuotaExceededRecently()) return;
     try {
       const [mC, pC, eC, rC] = await Promise.all([
         getCountFromServer(collection(db, 'members')),
@@ -186,7 +201,8 @@ export function AdminView() {
         setStatusHistory(hist);
       }
     } catch (error) {
-      handleFirestoreError(error, OperationType.GET, 'admin-overview');
+      if (isQuotaExceededError(error)) markQuotaExceeded();
+      else handleFirestoreError(error, OperationType.GET, 'admin-overview');
     }
   };
 
@@ -226,15 +242,28 @@ export function AdminView() {
     if (!user || !isSuperAdmin) return;
     setSeeding(true);
     try {
-      await seedClubSampleData(user.uid, actorName);
+      const result = await seedClubSampleData(user.uid, actorName);
+      if (result.quotaExceeded) {
+        toast('Daily database quota reached — cached data remains available.', 'error');
+        return;
+      }
+      if (result.created === 0) {
+        toast(`Sample records already exist (${result.skipped} preserved).`, 'info');
+        return;
+      }
       await logAdminAction(
         user.uid,
         actorName,
         'Seeded sample club data',
         'system',
-        'Initial catalog records'
+        `${result.created} created, ${result.skipped} skipped`
       );
-      toast('Sample club data loaded into Firestore!', 'success');
+      toast(
+        result.skipped > 0
+          ? `Added ${result.created} sample records (${result.skipped} already existed).`
+          : `Loaded ${result.created} sample club records into Firestore!`,
+        'success'
+      );
       await load();
     } catch (err) {
       console.error(err);
@@ -358,6 +387,7 @@ export function AdminView() {
     if (!user || !canModerate) return;
     try {
       await deleteDoc(doc(db, 'posts', p.id));
+      void notifyLocalRecordDeleted('posts', p.id);
       await logAdminAction(
         user.uid,
         actorName,
@@ -600,7 +630,7 @@ export function AdminView() {
               >
                 <ShieldCheck className="w-5 h-5 text-[#C92335]" />
                 <p className="font-display text-base font-semibold">Roles & Permission Matrix</p>
-                <p className="text-xs text-neutral-500">Configure all 11 system roles, create custom roles, and tune granular permissions.</p>
+                <p className="text-xs text-neutral-500">Configure all 16 system roles, create custom roles, and tune granular permissions.</p>
               </button>
             )}
             {canDonations && (
@@ -637,6 +667,77 @@ export function AdminView() {
               </button>
             )}
           </div>
+
+          {canTestNotifications && (
+            <section className="rounded-xl bg-[#111B21] text-white border border-[#25D366]/30 p-5 space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="space-y-0.5 min-w-0">
+                  <h2 className="font-display text-base font-semibold flex items-center gap-2">
+                    <BellRing className="w-4 h-4 text-[#25D366] shrink-0" />
+                    Notification Alert Tester (12 Scenarios)
+                  </h2>
+                  <p className="text-xs text-neutral-300">
+                    Trigger stacked WhatsApp-style floating banners with photo previews, auto-dismiss progress bars, and synthesized audio chimes.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={togglePushSound}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
+                      pushSoundEnabled
+                        ? 'border-[#25D366]/60 bg-[#25D366]/15 text-[#25D366]'
+                        : 'border-white/20 text-neutral-300'
+                    }`}
+                  >
+                    {pushSoundEnabled ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
+                    {pushSoundEnabled ? 'Sound ON' : 'Muted'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void sendTestPushNotification()}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-bold bg-[#25D366] hover:bg-[#1FB858] text-[#081C15] transition-colors whitespace-nowrap"
+                  >
+                    <Play className="w-3.5 h-3.5 fill-current" />
+                    Test Notification
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-3 max-w-sm">
+                <span className="text-xs text-neutral-300 shrink-0">Volume</span>
+                <input
+                  type="range"
+                  min={0}
+                  max={100}
+                  value={Math.round(pushVolume * 100)}
+                  onChange={(e) => setPushVolumeValue(Number(e.target.value) / 100)}
+                  aria-label="Admin alert volume"
+                  className="flex-1 accent-[#25D366] h-1.5 cursor-pointer"
+                />
+                <span className="font-mono text-xs text-neutral-300 w-9 text-right tabular-nums">
+                  {Math.round(pushVolume * 100)}%
+                </span>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2">
+                {TEST_NOTIFICATION_SCENARIOS.map((scenario) => (
+                  <button
+                    key={scenario.id}
+                    type="button"
+                    onClick={() => void sendTestPushNotification(scenario.id)}
+                    className={`px-3 py-2 rounded-lg text-left text-xs font-medium border transition-colors ${
+                      scenario.id === 'emergency'
+                        ? 'bg-[#C92335]/15 border-[#C92335]/45 text-white hover:bg-[#C92335]/30'
+                        : 'bg-[#1A262D] border-white/10 text-neutral-100 hover:border-[#25D366]/60'
+                    }`}
+                  >
+                    {scenario.label[langKey]}
+                  </button>
+                ))}
+              </div>
+            </section>
+          )}
         </div>
       )}
 
@@ -728,6 +829,7 @@ export function AdminView() {
                           onClick={async () => {
                             if (rep.targetType === 'post') {
                               await deleteDoc(doc(db, 'posts', rep.postId)).catch(() => {});
+                              void notifyLocalRecordDeleted('posts', rep.postId);
                             } else if (rep.commentId) {
                               await deleteDoc(doc(db, 'posts', rep.postId, 'comments', rep.commentId)).catch(() => {});
                             }

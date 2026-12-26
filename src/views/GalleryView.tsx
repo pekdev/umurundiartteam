@@ -20,6 +20,12 @@ import { MediaImage } from '../components/MediaImage';
 import { Modal } from '../components/Modal';
 import { PostCard } from '../components/social/PostCard';
 import { useApp } from '../context/AppContext';
+import {
+  consumeGalleryPresetFilter,
+  DEFAULT_SHOWCASE_ITEMS,
+  GALLERY_FILTER_CATEGORIES,
+  matchesGalleryCategory,
+} from '../lib/aboutData';
 import { BRAND_ASSETS, MEDIA_PRESETS } from '../lib/assets';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import { compressImageFile } from '../lib/mediaUpload';
@@ -33,26 +39,30 @@ import {
   setCachedLikedIds,
   writeCache,
 } from '../lib/readCache';
-import type { GalleryItem, PostItem } from '../lib/types';
+import type { AboutSettings, AboutShowcaseItem, GalleryItem, PostItem } from '../lib/types';
 
 export function GalleryView() {
   const { t } = useTranslation();
-  const { user, isAdmin, can, openLightbox, openComposer, openAuthModal, setActiveView, toast } = useApp();
+  const { user, isAdmin, openLightbox, openComposer, openAuthModal, setActiveView, toast } = useApp();
   const fileRef = useRef<HTMLInputElement | null>(null);
   const checkedLikesRef = useRef<Set<string>>(new Set());
   const [items, setItems] = useState<GalleryItem[]>(() => readCacheStale<GalleryItem[]>('gallery_v1') || []);
+  const [showcaseItems, setShowcaseItems] = useState<AboutShowcaseItem[]>(() => {
+    const cachedAbout = readCacheStale<Partial<AboutSettings>>('about_settings_v1');
+    return cachedAbout?.showcaseItems?.length ? cachedAbout.showcaseItems : DEFAULT_SHOWCASE_ITEMS;
+  });
   const [feedPosts, setFeedPosts] = useState<PostItem[]>([]);
   const [likedIds, setLikedIds] = useState<Set<string>>(() =>
     user ? getCachedLikedIds(user.uid) : new Set()
   );
   const [bookmarkedIds, setBookmarkedIds] = useState<Set<string>>(new Set());
-  const [catFilter, setCatFilter] = useState('All');
+  const [catFilter, setCatFilter] = useState<string>(() => consumeGalleryPresetFilter() || 'All');
   const [loading, setLoading] = useState(() => !readCacheStale<GalleryItem[]>('gallery_v1'));
 
   const [createOpen, setCreateOpen] = useState(false);
   const [title, setTitle] = useState('');
   const [album, setAlbum] = useState('Bujumbura Stage 2027');
-  const [category, setCategory] = useState('Slam');
+  const [category, setCategory] = useState<string>('Slam & Spoken Word');
   const [mediaUrl, setMediaUrl] = useState<string>(BRAND_ASSETS.slamPoetry);
   const [caption, setCaption] = useState('');
   const [uploading, setUploading] = useState(false);
@@ -73,7 +83,7 @@ export function GalleryView() {
     setLoading(true);
     try {
       const snap = await getDocs(
-        query(collection(db, 'gallery'), orderBy('createdAt', 'desc'), limit(24))
+        query(collection(db, 'gallery'), orderBy('createdAt', 'desc'), limit(36))
       );
       const list = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<GalleryItem, 'id'>) }));
       setItems(list);
@@ -88,6 +98,23 @@ export function GalleryView() {
 
   useEffect(() => {
     void load();
+    // Pull custom showcase cards from settings/about if cached or available
+    const cachedAbout = readCache<Partial<AboutSettings>>('about_settings_v1', 10 * 60 * 1000);
+    if (cachedAbout?.showcaseItems?.length) {
+      setShowcaseItems(cachedAbout.showcaseItems);
+    } else if (!isQuotaExceededRecently()) {
+      void getDoc(doc(db, 'settings', 'about'))
+        .then((snap) => {
+          if (snap.exists()) {
+            const data = snap.data() as Partial<AboutSettings>;
+            if (Array.isArray(data.showcaseItems) && data.showcaseItems.length > 0) {
+              setShowcaseItems(data.showcaseItems);
+            }
+          }
+        })
+        .catch(() => {});
+    }
+
     if (isQuotaExceededRecently()) return;
     const unsub = onSnapshot(
       query(collection(db, 'posts'), where('visibility', '==', 'public'), orderBy('createdAt', 'desc'), limit(12)),
@@ -213,7 +240,7 @@ export function GalleryView() {
 
   const handleAdd = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!user || !mediaUrl.trim()) return;
+    if (!user || !isAdmin || !mediaUrl.trim()) return;
     try {
       await addDoc(collection(db, 'gallery'), {
         title: title.trim().slice(0, 120),
@@ -235,8 +262,7 @@ export function GalleryView() {
     }
   };
 
-  const categories = ['All', 'Slam', 'Theatre', 'Dance', 'Music', 'Visual Arts'];
-  const filtered = catFilter === 'All' ? items : items.filter((i) => i.category === catFilter);
+  const filtered = items.filter((i) => matchesGalleryCategory(i.category, catFilter));
 
   return (
     <div className="space-y-6">
@@ -247,21 +273,19 @@ export function GalleryView() {
             Visual archive of stage performances, rehearsals, cultural festivals, and exhibitions.
           </p>
         </div>
-        {user && (
+        {isAdmin && (
           <div className="flex flex-wrap items-center gap-2 shrink-0">
-            {can('posts.create') && (
-              <button
-                type="button"
-                onClick={() => openComposer({ defaultPostType: 'photo' })}
-                className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 rounded-lg text-xs sm:text-sm font-medium border border-neutral-300 dark:border-neutral-700 whitespace-nowrap"
-              >
-                Share Photo Post
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={() => openComposer({ defaultPostType: 'photo' })}
+              className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 rounded-lg text-xs sm:text-sm font-medium border border-neutral-300 dark:border-neutral-700 whitespace-nowrap"
+            >
+              Share Photo Post
+            </button>
             <button
               type="button"
               onClick={() => setCreateOpen(true)}
-              className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg text-xs sm:text-sm font-medium bg-[#C92335] text-white whitespace-nowrap shrink-0"
+              className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg text-xs sm:text-sm font-medium bg-[#C92335] hover:bg-[#B51F2C] text-white whitespace-nowrap shrink-0"
             >
               <Plus className="w-4 h-4" />
               {t('community.uploadPhoto')}
@@ -270,8 +294,42 @@ export function GalleryView() {
         )}
       </div>
 
+      {/* Featured 4 Artistic Discipline Collections (Slam & Spoken Word, Heritage Dance, Music Production, Visual Exhibitions) */}
+      <section className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4" aria-label="Featured gallery collections">
+        {showcaseItems.slice(0, 4).map((sc) => {
+          const active = catFilter === sc.category || catFilter === sc.label;
+          return (
+            <button
+              key={sc.label}
+              type="button"
+              onClick={() => setCatFilter(active ? 'All' : sc.category || sc.label)}
+              className={`relative aspect-[4/3] rounded-xl overflow-hidden text-left group border-2 transition-all bg-neutral-900 ${
+                active ? 'border-[#C92335]' : 'border-transparent hover:border-neutral-400 dark:hover:border-neutral-600'
+              }`}
+            >
+              <MediaImage
+                src={sc.imageUrl}
+                alt=""
+                className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"
+              />
+              <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/25 to-transparent" />
+              <div className="absolute inset-x-0 bottom-0 p-3">
+                <span className="block font-display text-xs sm:text-sm font-semibold text-white leading-tight">
+                  {sc.label}
+                </span>
+                {sc.caption && (
+                  <span className="hidden sm:block text-[11px] text-neutral-300 line-clamp-1 mt-0.5">
+                    {sc.caption}
+                  </span>
+                )}
+              </div>
+            </button>
+          );
+        })}
+      </section>
+
       <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-1">
-        {categories.map((c) => (
+        {GALLERY_FILTER_CATEGORIES.map((c) => (
           <button
             key={c}
             type="button"
@@ -279,7 +337,7 @@ export function GalleryView() {
             className={`px-3.5 py-2 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
               catFilter === c
                 ? 'bg-neutral-900 dark:bg-white text-white dark:text-neutral-900'
-                : 'bg-white dark:bg-[#121314] border border-neutral-200 dark:border-[#222427] text-neutral-600 dark:text-neutral-300'
+                : 'bg-white dark:bg-[#121314] border border-neutral-200 dark:border-[#222427] text-neutral-600 dark:text-neutral-300 hover:border-neutral-400'
             }`}
           >
             {c === 'All' ? t('common.all') : c}
@@ -318,7 +376,7 @@ export function GalleryView() {
                     <p className="text-xs text-neutral-500 line-clamp-2 mt-1">{item.caption}</p>
                   )}
                 </div>
-                {user && (isAdmin || item.uploadedBy === user.uid) && (
+                {isAdmin && (
                   <button
                     type="button"
                     onClick={async () => {
@@ -375,7 +433,7 @@ export function GalleryView() {
                     )
                   )
                 }
-                onEdit={(p) => openComposer({ editingPost: p })}
+                onEdit={isAdmin ? (p) => openComposer({ editingPost: p }) : undefined}
                 onDeleted={(id) => setFeedPosts((prev) => prev.filter((x) => x.id !== id))}
               />
             ))}
@@ -383,47 +441,51 @@ export function GalleryView() {
         </section>
       )}
 
-      <Modal open={createOpen} onClose={() => setCreateOpen(false)} title={t('community.uploadPhoto')}>
-        <form onSubmit={(e) => void handleAdd(e)} className="space-y-4">
-          <input type="text" required value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Title" className="w-full rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-[#191B1E] px-3 py-2 text-sm" />
-          <div className="grid grid-cols-2 gap-3">
-            <input type="text" value={album} onChange={(e) => setAlbum(e.target.value)} placeholder="Album" className="rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-[#191B1E] px-3 py-2 text-sm" />
-            <select value={category} onChange={(e) => setCategory(e.target.value)} className="rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-[#191B1E] px-3 py-2 text-sm">
-              {categories.filter((c) => c !== 'All').map((c) => <option key={c} value={c}>{c}</option>)}
-            </select>
-          </div>
-          <div className="flex items-center justify-between">
-            <span className="text-xs text-neutral-500">Select photo</span>
-            <input ref={fileRef} type="file" accept="image/*" onChange={(e) => void handleFile(e)} className="hidden" />
-            <button
-              type="button"
-              disabled={uploading}
-              onClick={() => fileRef.current?.click()}
-              className="inline-flex items-center gap-1.5 text-xs font-medium text-[#168447] hover:underline"
-            >
-              <Upload className="w-3.5 h-3.5" />
-              {uploading ? t('common.loading') : t('community.uploadPhoto')}
-            </button>
-          </div>
-          <div className="grid grid-cols-5 gap-2">
-            {MEDIA_PRESETS.map((p) => (
-              <button key={p.id} type="button" onClick={() => setMediaUrl(p.url)} className={`aspect-square rounded-md overflow-hidden border-2 ${mediaUrl === p.url ? 'border-[#C92335]' : 'border-transparent'}`}>
-                <img src={p.url} alt={p.label} className="w-full h-full object-cover" />
-              </button>
-            ))}
-          </div>
-          {mediaUrl && (
-            <div className="aspect-[16/9] rounded-lg overflow-hidden bg-neutral-900">
-              <MediaImage src={mediaUrl} alt="Preview" className="w-full h-full object-cover" />
+      {isAdmin && (
+        <Modal open={createOpen} onClose={() => setCreateOpen(false)} title={t('community.uploadPhoto')}>
+          <form onSubmit={(e) => void handleAdd(e)} className="space-y-4">
+            <input type="text" required value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Title" className="w-full rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-[#191B1E] px-3 py-2 text-sm" />
+            <div className="grid grid-cols-2 gap-3">
+              <input type="text" value={album} onChange={(e) => setAlbum(e.target.value)} placeholder="Album" className="rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-[#191B1E] px-3 py-2 text-sm" />
+              <select value={category} onChange={(e) => setCategory(e.target.value)} className="rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-[#191B1E] px-3 py-2 text-sm">
+                {GALLERY_FILTER_CATEGORIES.filter((c) => c !== 'All').map((c) => (
+                  <option key={c} value={c}>{c}</option>
+                ))}
+              </select>
             </div>
-          )}
-          <textarea rows={2} value={caption} onChange={(e) => setCaption(e.target.value)} placeholder="Caption..." className="w-full rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-[#191B1E] p-3 text-sm" />
-          <div className="flex justify-end gap-2">
-            <button type="button" onClick={() => setCreateOpen(false)} className="px-4 py-2 text-sm rounded-lg border border-neutral-300 dark:border-neutral-700">{t('common.cancel')}</button>
-            <button type="submit" disabled={uploading} className="px-5 py-2 text-sm font-medium rounded-lg bg-[#C92335] text-white disabled:opacity-50">{t('common.save')}</button>
-          </div>
-        </form>
-      </Modal>
+            <div className="flex items-center justify-between">
+              <span className="text-xs text-neutral-500">Select photo</span>
+              <input ref={fileRef} type="file" accept="image/*" onChange={(e) => void handleFile(e)} className="hidden" />
+              <button
+                type="button"
+                disabled={uploading}
+                onClick={() => fileRef.current?.click()}
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-[#168447] hover:underline"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                {uploading ? t('common.loading') : t('community.uploadPhoto')}
+              </button>
+            </div>
+            <div className="grid grid-cols-5 gap-2">
+              {MEDIA_PRESETS.map((p) => (
+                <button key={p.id} type="button" onClick={() => setMediaUrl(p.url)} className={`aspect-square rounded-md overflow-hidden border-2 ${mediaUrl === p.url ? 'border-[#C92335]' : 'border-transparent'}`}>
+                  <img src={p.url} alt={p.label} className="w-full h-full object-cover" />
+                </button>
+              ))}
+            </div>
+            {mediaUrl && (
+              <div className="aspect-[16/9] rounded-lg overflow-hidden bg-neutral-900">
+                <MediaImage src={mediaUrl} alt="Preview" className="w-full h-full object-cover" />
+              </div>
+            )}
+            <textarea rows={2} value={caption} onChange={(e) => setCaption(e.target.value)} placeholder="Caption..." className="w-full rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-[#191B1E] p-3 text-sm" />
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setCreateOpen(false)} className="px-4 py-2 text-sm rounded-lg border border-neutral-300 dark:border-neutral-700">{t('common.cancel')}</button>
+              <button type="submit" disabled={uploading} className="px-5 py-2 text-sm font-medium rounded-lg bg-[#C92335] text-white disabled:opacity-50">{t('common.save')}</button>
+            </div>
+          </form>
+        </Modal>
+      )}
     </div>
   );
 }

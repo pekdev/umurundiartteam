@@ -344,6 +344,45 @@
       },
       "required": ["orgName", "tagline", "logoUrl", "updatedBy", "updatedAt"]
     },
+    "AboutSettings": {
+      "title": "AboutSettings",
+      "description": "Publicly readable editable About Us page configuration managed by admins.",
+      "type": "object",
+      "properties": {
+        "orgName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "locationLabel": { "type": "string", "maxLength": 140 },
+        "tagline": { "type": "string", "maxLength": 220 },
+        "heroImageUrl": { "type": "string", "maxLength": 180000 },
+        "logoUrl": { "type": "string", "maxLength": 180000 },
+        "missionTitle": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "missionBody": { "type": "string", "maxLength": 4000 },
+        "philosophyTitle": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "philosophyItems": { "type": "array", "maxLength": 12 },
+        "showcaseItems": { "type": "array", "maxLength": 8 },
+        "footerNote": { "type": "string", "maxLength": 220 },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["orgName", "locationLabel", "tagline", "heroImageUrl", "logoUrl", "missionTitle", "missionBody", "philosophyTitle", "philosophyItems", "showcaseItems", "footerNote", "updatedBy", "updatedAt"]
+    },
+    "AboutMember": {
+      "title": "AboutMember",
+      "description": "Manually added About Us team member card with imported photo and metadata.",
+      "type": "object",
+      "properties": {
+        "fullName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "roleTitle": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "department": { "type": "string", "maxLength": 80 },
+        "bio": { "type": "string", "maxLength": 800 },
+        "photoUrl": { "type": "string", "maxLength": 180000 },
+        "contactInfo": { "type": "string", "maxLength": 160 },
+        "displayOrder": { "type": "number" },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["fullName", "roleTitle", "department", "bio", "photoUrl", "contactInfo", "displayOrder", "createdBy", "createdAt", "updatedAt"]
+    },
     "NotificationItem": {
       "title": "NotificationItem",
       "description": "User-scoped activity notification record.",
@@ -788,7 +827,8 @@
     "/gallery/{mediaId}": { "schema": { "$ref": "#/entities/GalleryItem" }, "description": "Photo and video gallery showcase." },
     "/tasks/{taskId}": { "schema": { "$ref": "#/entities/TaskItem" }, "description": "Commission and department tasks." },
     "/messages/{msgId}": { "schema": { "$ref": "#/entities/MessageItem" }, "description": "Internal group channel and direct messages." },
-    "/settings/{settingId}": { "schema": { "$ref": "#/entities/BrandingSettings" }, "description": "Publicly readable branding configuration managed by admins." },
+    "/settings/{settingId}": { "schema": { "$ref": "#/entities/BrandingSettings" }, "description": "Publicly readable branding and About Us configuration managed by admins." },
+    "/about_members/{memberId}": { "schema": { "$ref": "#/entities/AboutMember" }, "description": "Manually curated About Us team member cards managed by admins." },
     "/notifications/{notifId}": { "schema": { "$ref": "#/entities/NotificationItem" }, "description": "User-scoped notifications." },
     "/bookmarks/{bookmarkId}": { "schema": { "$ref": "#/entities/BookmarkItem" }, "description": "User-scoped saved publication bookmarks." },
     "/auditLogs/{logId}": { "schema": { "$ref": "#/entities/AuditLogItem" }, "description": "Immutable admin audit log records." },
