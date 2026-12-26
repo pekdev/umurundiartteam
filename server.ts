@@ -25,7 +25,7 @@ import {
   verifyFirebaseIdToken,
   type VerifiedFirebaseUser,
 } from './server/auth.ts';
-import { FirestoreRestClient } from './server/firestoreRest.ts';
+import { FirestoreRestClient, type FsDoc } from './server/firestoreRest.ts';
 import {
   chunkText,
   cosineSimilarity,
@@ -96,9 +96,54 @@ function checkRateLimit(key: string, maxPerMin = 20): boolean {
   return true;
 }
 
+let rolesCache: { value: RoleDefinition[]; expiresAt: number } | null = null;
+const principalCache = new Map<string, { value: AuthedPrincipal; expiresAt: number }>();
+const aiDocCache = new Map<string, { value: FsDoc | null; expiresAt: number }>();
+let publicAiContextCache: {
+  value: {
+    ragChunksRaw: FsDoc[];
+    socialPostsRaw: FsDoc[];
+    publicEvents: FsDoc[];
+    publicAnnouncements: FsDoc[];
+    publicArtists: FsDoc[];
+  };
+  expiresAt: number;
+} | null = null;
+
+async function getCachedAiDoc(path: string, idToken?: string | null): Promise<FsDoc | null> {
+  const hit = aiDocCache.get(path);
+  if (hit && Date.now() < hit.expiresAt) return hit.value;
+  const doc = await fsClient.getDoc(path, idToken).catch(() => null);
+  aiDocCache.set(path, { value: doc, expiresAt: Date.now() + 10 * 60_000 });
+  return doc;
+}
+
+async function getCachedPublicAiContext(idToken?: string | null) {
+  if (publicAiContextCache && Date.now() < publicAiContextCache.expiresAt) {
+    return publicAiContextCache.value;
+  }
+  const [ragChunksRaw, socialPostsRaw, publicEvents, publicAnnouncements, publicArtists] =
+    await Promise.all([
+      fsClient.listCollection('ai_knowledge_chunks', 40, idToken).catch(() => []),
+      fsClient.listCollection('ai_social_posts', 40, idToken).catch(() => []),
+      fsClient.runStructuredQuery('events', 'visibility', 'public', 8, idToken).catch(() => []),
+      fsClient.runStructuredQuery('announcements', 'audience', 'public', 6, idToken).catch(() => []),
+      fsClient.runStructuredQuery('members', 'status', 'active', 15, idToken).catch(() => []),
+    ]);
+  const value = { ragChunksRaw, socialPostsRaw, publicEvents, publicAnnouncements, publicArtists };
+  publicAiContextCache = { value, expiresAt: Date.now() + 10 * 60_000 };
+  return value;
+}
+
 async function loadRolesFromDb(idToken?: string | null): Promise<RoleDefinition[]> {
-  const docs = await fsClient.listCollection('roles', 50, idToken);
-  if (docs.length === 0) return DEFAULT_SYSTEM_ROLES;
+  if (rolesCache && Date.now() < rolesCache.expiresAt) {
+    return rolesCache.value;
+  }
+  const docs = await fsClient.listCollection('roles', 30, idToken).catch(() => []);
+  if (docs.length === 0) {
+    rolesCache = { value: DEFAULT_SYSTEM_ROLES, expiresAt: Date.now() + 5 * 60_000 };
+    return DEFAULT_SYSTEM_ROLES;
+  }
   const mapped: RoleDefinition[] = docs.map((d) => ({
     id: d.id,
     name: String(d.data.name || d.id),
@@ -115,6 +160,7 @@ async function loadRolesFromDb(idToken?: string | null): Promise<RoleDefinition[
   for (const def of DEFAULT_SYSTEM_ROLES) {
     if (!known.has(def.slug)) mapped.push(def);
   }
+  rolesCache = { value: mapped, expiresAt: Date.now() + 15 * 60_000 };
   return mapped;
 }
 
@@ -144,14 +190,19 @@ async function resolvePrincipal(req: Request): Promise<AuthedPrincipal> {
     };
   }
 
+  const cachedPrincipal = principalCache.get(user.uid);
+  if (cachedPrincipal && Date.now() < cachedPrincipal.expiresAt) {
+    return { ...cachedPrincipal.value, user };
+  }
+
   const isBootstrappedSuperAdmin =
     user.emailVerified && user.email.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase();
 
   const [roles, memberDoc, roleAssignDoc, adminDoc] = await Promise.all([
-    loadRolesFromDb(user.token),
-    fsClient.getDoc(`members/${user.uid}`, user.token),
-    fsClient.getDoc(`user_roles/${user.uid}`, user.token),
-    fsClient.getDoc(`admins/${user.uid}`, user.token),
+    loadRolesFromDb(user.token).catch(() => DEFAULT_SYSTEM_ROLES),
+    fsClient.getDoc(`members/${user.uid}`, user.token).catch(() => null),
+    fsClient.getDoc(`user_roles/${user.uid}`, user.token).catch(() => null),
+    fsClient.getDoc(`admins/${user.uid}`, user.token).catch(() => null),
   ]);
 
   const status = String(memberDoc?.data.status || (isBootstrappedSuperAdmin ? 'active' : 'pending'));
@@ -181,7 +232,7 @@ async function resolvePrincipal(req: Request): Promise<AuthedPrincipal> {
   const isSuperAdmin = !isSuspended && roleSlugs.includes('super_admin');
   const permissions = resolveEffectivePermissions(roleSlugs, roles, isSuspended);
 
-  return {
+  const result: AuthedPrincipal = {
     user,
     roleSlugs,
     permissions,
@@ -189,6 +240,8 @@ async function resolvePrincipal(req: Request): Promise<AuthedPrincipal> {
     displayName,
     isSuperAdmin,
   };
+  principalCache.set(user.uid, { value: result, expiresAt: Date.now() + 60_000 });
+  return result;
 }
 
 function requireAuth(req: Request, res: Response, next: NextFunction) {
@@ -678,7 +731,7 @@ async function startServer() {
           'ai_settings/config',
           {
             enabled: true,
-            model: 'gemini-helium',
+            model: 'gemini-3.5-flash-lite',
             allowPublicAccess: true,
             allowInternalAccess: true,
             disabledModes: [],
@@ -1275,8 +1328,8 @@ async function startServer() {
       return;
     }
 
-    // Load global AI settings (fail-open to defaults if not seeded yet)
-    const settingsDoc = await fsClient.getDoc('ai_settings/config', p.user?.token).catch(() => null);
+    // Load global AI settings with 10-minute in-memory cache (fail-open to defaults)
+    const settingsDoc = await getCachedAiDoc('ai_settings/config', p.user?.token);
     const aiEnabled = settingsDoc?.data.enabled !== false;
     const allowPublic = settingsDoc?.data.allowPublicAccess !== false;
     const allowInternal = settingsDoc?.data.allowInternalAccess !== false;
@@ -1284,9 +1337,9 @@ async function startServer() {
       ? settingsDoc.data.disabledModes.map(String)
       : [];
     const configuredModel =
-      settingsDoc?.data.model === 'gemini-3.5-flash-lite'
-        ? 'gemini-3.5-flash-lite'
-        : 'gemini-helium';
+      settingsDoc?.data.model === 'gemini-helium'
+        ? 'gemini-helium'
+        : 'gemini-3.5-flash-lite';
 
     if (!aiEnabled) {
       res.status(503).json({
@@ -1352,13 +1405,9 @@ async function startServer() {
     }
 
     try {
-      // Load RAG chunks, verified social posts, and strictly authorized Firestore records in parallel
+      // Load cached public RAG chunks/context (10m TTL) and authorized records with tight bounds
       const [
-        ragChunksRaw,
-        socialPostsRaw,
-        publicEvents,
-        publicAnnouncements,
-        publicArtists,
+        publicRag,
         internalEvents,
         internalDocs,
         internalTasks,
@@ -1366,34 +1415,40 @@ async function startServer() {
         adminMembers,
         adminProjects,
       ] = await Promise.all([
-        fsClient.listCollection('ai_knowledge_chunks', 120, p.user?.token).catch(() => []),
-        fsClient.listCollection('ai_social_posts', 120, p.user?.token).catch(() => []),
-        fsClient.runStructuredQuery('events', 'visibility', 'public', 12, p.user?.token),
-        fsClient.runStructuredQuery('announcements', 'audience', 'public', 8, p.user?.token),
-        fsClient.runStructuredQuery('members', 'status', 'active', 25, p.user?.token),
+        getCachedPublicAiContext(p.user?.token),
         canSeeInternal
-          ? fsClient.listCollection('events', 20, p.user?.token)
+          ? fsClient.listCollection('events', 12, p.user?.token).catch(() => [])
           : Promise.resolve([]),
         canSeeInternal
-          ? fsClient.listCollection('documents', 15, p.user?.token)
+          ? fsClient.listCollection('documents', 10, p.user?.token).catch(() => [])
           : Promise.resolve([]),
         canSeeInternal
-          ? fsClient.listCollection('tasks', 15, p.user?.token)
+          ? fsClient.listCollection('tasks', 10, p.user?.token).catch(() => [])
           : Promise.resolve([]),
         canSeeFinances && p.user
-          ? fsClient.listCollection('finances', 60, p.user.token)
+          ? fsClient.listCollection('finances', 25, p.user.token).catch(() => [])
           : Promise.resolve([]),
         modeDef.id === 'administrative_analyst' && isAdminPrincipal && p.user
-          ? fsClient.listCollection('members', 120, p.user.token)
+          ? fsClient.listCollection('members', 40, p.user.token).catch(() => [])
           : Promise.resolve([]),
         modeDef.id === 'administrative_analyst' && isAdminPrincipal && p.user
-          ? fsClient.listCollection('projects', 40, p.user.token)
+          ? fsClient.listCollection('projects', 20, p.user.token).catch(() => [])
           : Promise.resolve([]),
       ]);
+      const {
+        ragChunksRaw,
+        socialPostsRaw,
+        publicEvents,
+        publicAnnouncements,
+        publicArtists,
+      } = publicRag;
 
-      // Optional query embedding for hybrid semantic + lexical RAG ranking
+      // Optional query embedding for hybrid semantic + lexical RAG ranking (3s cap)
       const queryEmbedding = ragChunksRaw.some((c) => Array.isArray(c.data.embedding))
-        ? await generateEmbedding(ai, message)
+        ? await Promise.race([
+            generateEmbedding(ai, message).catch(() => undefined),
+            new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 3000)),
+          ])
         : undefined;
 
       // Filter RAG chunks STRICTLY by caller's role
@@ -1602,10 +1657,10 @@ async function startServer() {
         );
       }
 
-      // Inject live non-secret donation config & transparency stats for UAT AI
+      // Inject cached non-secret donation config & transparency stats for UAT AI (10m TTL)
       const [donCfgDoc, donStatsDoc] = await Promise.all([
-        fsClient.getDoc('donation_settings/config', null).catch(() => null),
-        fsClient.getDoc('donation_public_stats/summary', null).catch(() => null),
+        getCachedAiDoc('donation_settings/config', null),
+        getCachedAiDoc('donation_public_stats/summary', null),
       ]);
       const donCap = getDonationProviderCapability();
       const donCfg = donCfgDoc?.data || {};
@@ -1660,13 +1715,41 @@ async function startServer() {
         `User: ${sanitizeUntrustedText(message, 2000)}`,
       ].join('\n\n');
 
-      const interaction = await ai.interactions.create({
-        model: configuredModel,
-        system_instruction: systemInstruction,
-        input: transcript,
-        generation_config: { thinking_level: 'low' },
-        store: false,
-      });
+      let modelUsed: 'gemini-helium' | 'gemini-3.5-flash-lite' = configuredModel;
+      let interaction: Awaited<ReturnType<typeof ai.interactions.create>>;
+      try {
+        const primaryTimeoutMs = configuredModel === 'gemini-helium' ? 6_000 : 20_000;
+        interaction = await Promise.race([
+          ai.interactions.create({
+            model: configuredModel,
+            system_instruction: systemInstruction,
+            input: transcript,
+            generation_config: { thinking_level: 'low' },
+            store: false,
+          }),
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error(`${configuredModel} timed out.`)), primaryTimeoutMs)
+          ),
+        ]);
+      } catch (primaryErr) {
+        if (configuredModel === 'gemini-3.5-flash-lite') {
+          throw primaryErr;
+        }
+        // Automatic fast fallback when gemini-helium is slow or unavailable upstream
+        modelUsed = 'gemini-3.5-flash-lite';
+        interaction = await Promise.race([
+          ai.interactions.create({
+            model: 'gemini-3.5-flash-lite',
+            system_instruction: systemInstruction,
+            input: transcript,
+            generation_config: { thinking_level: 'low' },
+            store: false,
+          }),
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error('UAT AI timed out while generating a response.')), 20_000)
+          ),
+        ]);
+      }
 
       const reply = (interaction.output_text || '').trim();
       if (!reply) {
@@ -1677,7 +1760,7 @@ async function startServer() {
       const estimatedInputTokens = estimateTokens(systemInstruction + transcript);
       const estimatedOutputTokens = estimateTokens(reply);
       const estimatedCostUsd = estimateCostUsd(
-        configuredModel,
+        modelUsed,
         estimatedInputTokens,
         estimatedOutputTokens
       );
@@ -1715,7 +1798,7 @@ async function startServer() {
         roleScope: p.roleSlugs,
         canSeeFinances,
         canSeeInternal,
-        modelUsed: configuredModel,
+        modelUsed,
         estimatedInputTokens,
         estimatedOutputTokens,
         estimatedCostUsd,

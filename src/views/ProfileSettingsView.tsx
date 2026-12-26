@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { EmailAuthProvider, linkWithCredential } from 'firebase/auth';
 import { doc, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
 import {
   BellOff,
@@ -9,8 +10,10 @@ import {
   Download,
   Edit3,
   ExternalLink,
+  KeyRound,
   Layers,
   LogOut,
+  Mail,
   MapPin,
   Moon,
   RotateCcw,
@@ -71,6 +74,7 @@ export function ProfileSettingsView() {
     refreshProfile,
     patchProfileLocal,
     openAuthModal,
+    resetPasswordEmail,
     signOutUser,
     isAdmin,
     toast,
@@ -95,6 +99,11 @@ export function ProfileSettingsView() {
   const [saving, setSaving] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [resettingCache, setResettingCache] = useState(false);
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [linkingPassword, setLinkingPassword] = useState(false);
+  const [sendingResetLink, setSendingResetLink] = useState(false);
+  const [passwordLinkedLocal, setPasswordLinkedLocal] = useState(false);
 
   useEffect(() => {
     if (profile) {
@@ -678,6 +687,200 @@ export function ProfileSettingsView() {
                   ))}
               </div>
             )}
+          </div>
+
+          {/* Security: Set a personal password for Google accounts */}
+          <div className="bg-white dark:bg-[#121314] border border-neutral-200 dark:border-[#222427] rounded-xl p-5 space-y-3">
+            <div className="flex items-center gap-2">
+              <KeyRound className="w-4 h-4 text-[#C92335]" />
+              <h2 className="font-display text-base font-semibold">
+                {isFr ? 'Sécurité & Mot de passe' : 'Security & Password'}
+              </h2>
+            </div>
+            {(() => {
+              const hasPasswordProvider =
+                passwordLinkedLocal ||
+                user.providerData.some((p) => p.providerId === 'password');
+              const isGoogleAccount = user.providerData.some(
+                (p) => p.providerId === 'google.com'
+              );
+              const handleLinkPassword = async (e: React.FormEvent) => {
+                e.preventDefault();
+                if (!user.email) {
+                  toast(
+                    isFr
+                      ? 'Aucune adresse e-mail associée à ce compte.'
+                      : 'No email address is linked to this account.',
+                    'error'
+                  );
+                  return;
+                }
+                if (newPassword.length < 6) {
+                  toast(
+                    isFr
+                      ? 'Le mot de passe doit contenir au moins 6 caractères.'
+                      : 'Password must be at least 6 characters long.',
+                    'error'
+                  );
+                  return;
+                }
+                if (newPassword !== confirmPassword) {
+                  toast(
+                    isFr
+                      ? 'Les deux mots de passe ne correspondent pas.'
+                      : 'Passwords do not match.',
+                    'error'
+                  );
+                  return;
+                }
+                setLinkingPassword(true);
+                try {
+                  const credential = EmailAuthProvider.credential(user.email, newPassword);
+                  await linkWithCredential(user, credential);
+                  setPasswordLinkedLocal(true);
+                  setNewPassword('');
+                  setConfirmPassword('');
+                  toast(
+                    isFr
+                      ? 'Mot de passe ajouté ! Vous pouvez maintenant vous connecter par e-mail et mot de passe.'
+                      : 'Password added! You can now sign in with your email and password.',
+                    'success'
+                  );
+                } catch (err) {
+                  const msg = err instanceof Error ? err.message : '';
+                  if (msg.includes('provider-already-linked')) {
+                    setPasswordLinkedLocal(true);
+                    toast(
+                      isFr
+                        ? 'Un mot de passe est déjà associé à ce compte. Utilisez le lien de réinitialisation pour le modifier.'
+                        : 'A password is already linked. Use the reset link below to change it.',
+                      'info'
+                    );
+                  } else if (msg.includes('requires-recent-login')) {
+                    toast(
+                      isFr
+                        ? 'Par sécurité, reconnectez-vous avec Google ou utilisez « Envoyer un lien par e-mail ».'
+                        : 'For security, sign in again with Google or use “Send reset link by email”.',
+                      'info'
+                    );
+                  } else if (msg.includes('weak-password')) {
+                    toast(
+                      isFr
+                        ? 'Mot de passe trop faible (minimum 6 caractères).'
+                        : 'Password is too weak (minimum 6 characters).',
+                      'error'
+                    );
+                  } else {
+                    toast(
+                      isFr
+                        ? 'Impossible d’ajouter le mot de passe pour le moment.'
+                        : 'Could not add password right now.',
+                      'error'
+                    );
+                  }
+                } finally {
+                  setLinkingPassword(false);
+                }
+              };
+
+              const handleSendResetLink = async () => {
+                if (!user.email) return;
+                setSendingResetLink(true);
+                try {
+                  await resetPasswordEmail(user.email);
+                } finally {
+                  setSendingResetLink(false);
+                }
+              };
+
+              if (hasPasswordProvider) {
+                return (
+                  <div className="space-y-3">
+                    <p className="text-xs text-neutral-500">
+                      {isFr
+                        ? 'Un mot de passe personnel est déjà configuré pour votre compte. Pour des raisons de sécurité, aucun mot de passe par défaut n’est utilisé.'
+                        : 'A personal password is already configured for your account. For security, no default password is used.'}
+                    </p>
+                    <button
+                      type="button"
+                      disabled={sendingResetLink || !user.email}
+                      onClick={() => void handleSendResetLink()}
+                      className="w-full inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg text-xs font-medium border border-neutral-300 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-[#191B1E] disabled:opacity-50"
+                    >
+                      <Mail className="w-3.5 h-3.5" />
+                      {sendingResetLink
+                        ? isFr
+                          ? 'Envoi...'
+                          : 'Sending...'
+                        : isFr
+                          ? 'Envoyer un lien de modification par e-mail'
+                          : 'Send password reset link by email'}
+                    </button>
+                  </div>
+                );
+              }
+
+              return (
+                <form onSubmit={(e) => void handleLinkPassword(e)} className="space-y-3">
+                  <p className="text-xs text-neutral-500 leading-relaxed">
+                    {isGoogleAccount
+                      ? isFr
+                        ? 'Vous êtes connecté avec Google. Pour des raisons de sécurité, aucun mot de passe par défaut n’est appliqué : choisissez votre propre mot de passe ci-dessous pour pouvoir aussi vous connecter par e-mail.'
+                        : 'You are signed in with Google. For security, no default password is used — choose your own password below to also sign in with email.'
+                      : isFr
+                        ? 'Définissez un mot de passe personnel (minimum 6 caractères) pour sécuriser votre connexion par e-mail.'
+                        : 'Set a personal password (at least 6 characters) to enable email sign-in.'}
+                  </p>
+                  <input
+                    type="password"
+                    required
+                    minLength={6}
+                    value={newPassword}
+                    onChange={(e) => setNewPassword(e.target.value)}
+                    placeholder={isFr ? 'Nouveau mot de passe (min 6 car.)' : 'New password (min 6 chars)'}
+                    className="w-full rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-[#191B1E] px-3 py-2 text-sm"
+                  />
+                  <input
+                    type="password"
+                    required
+                    minLength={6}
+                    value={confirmPassword}
+                    onChange={(e) => setConfirmPassword(e.target.value)}
+                    placeholder={isFr ? 'Confirmer le mot de passe' : 'Confirm password'}
+                    className="w-full rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-[#191B1E] px-3 py-2 text-sm"
+                  />
+                  <button
+                    type="submit"
+                    disabled={linkingPassword}
+                    className="w-full inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold bg-[#168447] hover:bg-[#176B42] text-white disabled:opacity-50"
+                  >
+                    <KeyRound className="w-3.5 h-3.5" />
+                    {linkingPassword
+                      ? isFr
+                        ? 'Enregistrement...'
+                        : 'Saving...'
+                      : isFr
+                        ? 'Ajouter mon mot de passe'
+                        : 'Add My Password'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={sendingResetLink || !user.email}
+                    onClick={() => void handleSendResetLink()}
+                    className="w-full inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg text-xs font-medium border border-neutral-300 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-[#191B1E] disabled:opacity-50"
+                  >
+                    <Mail className="w-3.5 h-3.5" />
+                    {sendingResetLink
+                      ? isFr
+                        ? 'Envoi...'
+                        : 'Sending...'
+                      : isFr
+                        ? 'Ou recevoir un lien par e-mail'
+                        : 'Or receive a link by email'}
+                  </button>
+                </form>
+              );
+            })()}
           </div>
 
           {/* Offline Drafts Queue CRUD */}

@@ -3,18 +3,42 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>UMURUNDI ART MANAGER — Official Digital Platform</title>
+    <title>UMURUNDI ART MANAGER – Burundi Arts &amp; Community Hub</title>
     <meta
       name="description"
-      content="Official digital management platform, artistic showcase, and social community ecosystem for UMURUNDI ARTS TEAM (Burundi). Empowering young talents through art, creativity and culture."
+      content="Discover Burundian slam poetry, music, dance, events, and artists with UMURUNDI ART MANAGER. Join our creative community and support arts in Burundi."
     />
-    <meta property="og:title" content="UMURUNDI ART MANAGER — Official Digital Platform" />
+    <meta
+      name="keywords"
+      content="UMURUNDI ARTS TEAM, UMURUNDI ART MANAGER, Burundi arts, slam poetry Burundi, Ngozi culture, Bujumbura events, Burundian artists, African music production, spoken word, PEKDEV"
+    />
+    <meta name="author" content="UMURUNDI ARTS TEAM — Developed by PEKDEV" />
+    <meta name="robots" content="index, follow, max-image-preview:large" />
+    <link rel="canonical" href="https://umurundiart.neocities.org/" />
+
+    <!-- OpenGraph / Social Share Cards -->
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="UMURUNDI ART MANAGER" />
+    <meta property="og:title" content="UMURUNDI ART MANAGER – Burundi Arts &amp; Community Hub" />
     <meta
       property="og:description"
-      content="Artistic community management, social network, events, music production, and organizational hub for UMURUNDI ARTS TEAM."
+      content="Discover Burundian slam poetry, music, dance, events, and artists with UMURUNDI ART MANAGER. Join our creative community and support arts in Burundi."
     />
-    <meta property="og:type" content="website" />
+    <meta property="og:image" content="/pwa-512x512.png" />
+    <meta property="og:image:alt" content="UMURUNDI ARTS TEAM logo and visual identity" />
+    <meta property="og:locale" content="en_US" />
+    <meta property="og:locale:alternate" content="fr_FR" />
+
+    <!-- Twitter / X Cards -->
     <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="UMURUNDI ART MANAGER – Burundi Arts &amp; Community Hub" />
+    <meta
+      name="twitter:description"
+      content="Discover Burundian slam poetry, music, dance, events, and artists with UMURUNDI ART MANAGER. Join our creative community and support arts in Burundi."
+    />
+    <meta name="twitter:image" content="/pwa-512x512.png" />
+
+    <!-- Theme & PWA -->
     <meta name="theme-color" content="#080909" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
@@ -22,12 +46,58 @@
     <meta name="apple-mobile-web-app-title" content="Umurundi" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
     <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+
+    <!-- Fonts -->
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
       href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,600;12..96,700&family=IBM+Plex+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
       rel="stylesheet"
     />
+
+    <!-- Schema.org Structured Data (JSON-LD) -->
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "Organization",
+            "name": "UMURUNDI ARTS TEAM",
+            "alternateName": "Umurundi Art Team",
+            "url": "https://umurundiart.neocities.org/",
+            "email": "umurundiartsteam@gmail.com",
+            "foundingDate": "2022-06-15",
+            "foundingLocation": {
+              "@type": "Place",
+              "name": "American Corner Ngozi, Burundi"
+            },
+            "areaServed": {
+              "@type": "Country",
+              "name": "Burundi"
+            },
+            "description": "Artistic collective and cultural community in Burundi promoting slam poetry, spoken word, theatre, dance, music, and visual arts.",
+            "sameAs": [
+              "https://www.instagram.com/umurundi_arts_team/",
+              "https://www.facebook.com/people/Umurundi-Arts-Team/61575249479469/",
+              "https://umurundiart.neocities.org/"
+            ]
+          },
+          {
+            "@type": "WebApplication",
+            "name": "UMURUNDI ART MANAGER",
+            "applicationCategory": "SocialNetworkingApplication",
+            "operatingSystem": "All",
+            "inLanguage": ["en", "fr", "rn"],
+            "description": "Official digital management platform, artistic showcase, events hub, and community ecosystem for UMURUNDI ARTS TEAM in Burundi.",
+            "offers": {
+              "@type": "Offer",
+              "price": "0",
+              "priceCurrency": "USD"
+            }
+          }
+        ]
+      }
+    </script>
   </head>
   <body class="bg-[#F6F6F5] text-[#111213] dark:bg-[#080909] dark:text-[#F5F5F5] antialiased selection:bg-[#C92335] selection:text-white">
     <div id="root"></div>

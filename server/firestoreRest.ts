@@ -65,11 +65,22 @@ function decodeDocument(raw: {
 
 export class FirestoreRestClient {
   private baseUrl: string;
+  private quotaCooldownUntil = 0;
 
   constructor(projectId: string, databaseId: string) {
     this.baseUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
       projectId
     )}/databases/${encodeURIComponent(databaseId)}/documents`;
+  }
+
+  private isCoolingDown(): boolean {
+    return Date.now() < this.quotaCooldownUntil;
+  }
+
+  private markIfQuotaExhausted(status: number): void {
+    if (status === 429) {
+      this.quotaCooldownUntil = Date.now() + 60_000;
+    }
   }
 
   private headers(idToken?: string | null): Record<string, string> {
@@ -79,10 +90,16 @@ export class FirestoreRestClient {
   }
 
   async getDoc(path: string, idToken?: string | null): Promise<FsDoc | null> {
+    if (this.isCoolingDown()) return null;
     const res = await fetch(`${this.baseUrl}/${path}`, {
       headers: this.headers(idToken),
+      signal: AbortSignal.timeout(4000),
     });
     if (res.status === 404) return null;
+    if (res.status === 429) {
+      this.markIfQuotaExhausted(res.status);
+      return null;
+    }
     if (!res.ok) {
       throw new Error(`Firestore GET ${path} failed (${res.status})`);
     }
@@ -98,9 +115,15 @@ export class FirestoreRestClient {
     pageSize = 50,
     idToken?: string | null
   ): Promise<FsDoc[]> {
+    if (this.isCoolingDown()) return [];
     const res = await fetch(`${this.baseUrl}/${collectionPath}?pageSize=${pageSize}`, {
       headers: this.headers(idToken),
+      signal: AbortSignal.timeout(4000),
     });
+    if (res.status === 429) {
+      this.markIfQuotaExhausted(res.status);
+      return [];
+    }
     if (res.status === 403 || res.status === 404) return [];
     if (!res.ok) return [];
     const json = (await res.json()) as {
@@ -116,6 +139,7 @@ export class FirestoreRestClient {
     limit = 40,
     idToken?: string | null
   ): Promise<FsDoc[]> {
+    if (this.isCoolingDown()) return [];
     const structuredQuery: Record<string, unknown> = {
       from: [{ collectionId }],
       limit,
@@ -133,7 +157,12 @@ export class FirestoreRestClient {
       method: 'POST',
       headers: this.headers(idToken),
       body: JSON.stringify({ structuredQuery }),
+      signal: AbortSignal.timeout(4000),
     });
+    if (res.status === 429) {
+      this.markIfQuotaExhausted(res.status);
+      return [];
+    }
     if (res.status === 403 || res.status === 404) return [];
     if (!res.ok) return [];
     const rows = (await res.json()) as {

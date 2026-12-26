@@ -155,10 +155,10 @@ export function AdminDonationsPanel() {
     setLoading(true);
     try {
       const [donSnap, cfgSnap, repSnap, errSnap, srvRes] = await Promise.all([
-        getDocs(query(collection(db, 'donations'), limit(200))).catch(() => null),
+        getDocs(query(collection(db, 'donations'), limit(50))).catch(() => null),
         getDoc(doc(db, 'donation_settings', 'config')).catch(() => null),
-        getDocs(query(collection(db, 'donation_reports'), limit(50))).catch(() => null),
-        getDocs(query(collection(db, 'donation_error_logs'), limit(60))).catch(() => null),
+        getDocs(query(collection(db, 'donation_reports'), limit(20))).catch(() => null),
+        getDocs(query(collection(db, 'donation_error_logs'), limit(20))).catch(() => null),
         fetch('/api/v1/donations/status-config').catch(() => null),
       ]);
       if (donSnap) {

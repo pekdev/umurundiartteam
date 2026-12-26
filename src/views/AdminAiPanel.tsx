@@ -185,13 +185,13 @@ export function AdminAiPanel() {
         useSnap,
       ] = await Promise.all([
         getDoc(doc(db, 'ai_settings', 'config')).catch(() => null),
-        getDocs(query(collection(db, 'ai_sources'), limit(20))).catch(() => null),
-        getDocs(query(collection(db, 'ai_source_sync_logs'), limit(40))).catch(() => null),
-        getDocs(query(collection(db, 'ai_knowledge_documents'), limit(100))).catch(() => null),
-        getDocs(query(collection(db, 'ai_document_reviews'), limit(50))).catch(() => null),
-        getDocs(query(collection(db, 'ai_social_posts'), limit(100))).catch(() => null),
-        getDocs(query(collection(db, 'ai_feedback'), limit(80))).catch(() => null),
-        getDocs(query(collection(db, 'ai_usage_logs'), limit(150))).catch(() => null),
+        getDocs(query(collection(db, 'ai_sources'), limit(15))).catch(() => null),
+        getDocs(query(collection(db, 'ai_source_sync_logs'), limit(15))).catch(() => null),
+        getDocs(query(collection(db, 'ai_knowledge_documents'), limit(30))).catch(() => null),
+        getDocs(query(collection(db, 'ai_document_reviews'), limit(20))).catch(() => null),
+        getDocs(query(collection(db, 'ai_social_posts'), limit(25))).catch(() => null),
+        getDocs(query(collection(db, 'ai_feedback'), limit(25))).catch(() => null),
+        getDocs(query(collection(db, 'ai_usage_logs'), limit(40))).catch(() => null),
       ]);
 
       if (cfgSnap && cfgSnap.exists()) {

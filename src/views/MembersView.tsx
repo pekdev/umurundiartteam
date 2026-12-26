@@ -84,7 +84,7 @@ export function MembersView() {
 
   const loadData = async (force = false) => {
     const membersCacheKey = canReadAllUsers ? 'members_all_v1' : 'members_public_v1';
-    const freshMembers = !force ? readCache<MemberPublic[]>(membersCacheKey, 5 * 60 * 1000) : null;
+    const freshMembers = !force ? readCache<MemberPublic[]>(membersCacheKey, 30 * 60 * 1000) : null;
     const staleMembers = freshMembers || readCacheStale<MemberPublic[]>(membersCacheKey);
 
     if (staleMembers && staleMembers.length > 0) {
@@ -122,8 +122,8 @@ export function MembersView() {
     try {
       if (!freshMembers) {
         const mQuery = canReadAllUsers
-          ? query(collection(db, 'members'), limit(120))
-          : query(collection(db, 'members'), where('status', '==', 'active'), limit(120));
+          ? query(collection(db, 'members'), limit(50))
+          : query(collection(db, 'members'), where('status', '==', 'active'), limit(50));
         const mSnap = await getDocs(mQuery);
         markFirestoreHealthy();
         const loadedMembers = mSnap.docs.map((d) => ({ id: d.id, ...(d.data() as MemberPublic) }));
@@ -134,7 +134,7 @@ export function MembersView() {
 
       if (user) {
         const rQuery = canApprove
-          ? query(collection(db, 'membershipRequests'), limit(60))
+          ? query(collection(db, 'membershipRequests'), limit(30))
           : query(
               collection(db, 'membershipRequests'),
               where('applicantUid', '==', user.uid),

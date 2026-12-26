@@ -54,7 +54,7 @@ export function FinancesView() {
     setLoading(true);
     try {
       const snap = await getDocs(
-        query(collection(db, 'finances'), orderBy('createdAt', 'desc'), limit(100))
+        query(collection(db, 'finances'), orderBy('createdAt', 'desc'), limit(40))
       );
       setTxs(
         snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<FinanceTx, 'id'>) }))

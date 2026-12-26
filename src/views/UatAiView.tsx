@@ -42,6 +42,11 @@ import { useApp } from '../context/AppContext';
 import { BRAND_ASSETS } from '../lib/assets';
 import { db } from '../lib/firebase';
 import { getRoleDisplayName } from '../lib/rbac';
+import {
+  isQuotaExceededError,
+  isQuotaExceededRecently,
+  markQuotaExceeded,
+} from '../lib/readCache';
 import type {
   AiCitation,
   AiKnowledgeCategory,
@@ -420,7 +425,7 @@ export function UatAiView() {
       const q = query(
         collection(db, 'ai_conversations'),
         where('ownerUid', '==', user.uid),
-        limit(30)
+        limit(15)
       );
       const snap = await getDocs(q);
       const list = snap.docs.map((d) => ({
@@ -486,7 +491,7 @@ export function UatAiView() {
       const q = query(
         collection(db, 'ai_conversations', conv.id, 'messages'),
         orderBy('createdAt', 'asc'),
-        limit(60)
+        limit(25)
       );
       const snap = await getDocs(q);
       const loaded: LocalMessage[] = await Promise.all(
@@ -589,21 +594,26 @@ export function UatAiView() {
   };
 
   const ensureConversation = async (firstMessage: string): Promise<string | null> => {
-    if (!user || isSuspended) return null;
+    if (!user || isSuspended || isQuotaExceededRecently()) return null;
     if (activeConvId) return activeConvId;
     try {
-      const ref = await addDoc(collection(db, 'ai_conversations'), {
-        ownerUid: user.uid,
-        title: firstMessage.slice(0, 60),
-        language: aiLang,
-        modeId: selectedMode,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+      const ref = await Promise.race([
+        addDoc(collection(db, 'ai_conversations'), {
+          ownerUid: user.uid,
+          title: firstMessage.slice(0, 60),
+          language: aiLang,
+          modeId: selectedMode,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        }),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 2000)),
+      ]);
+      if (!ref) return null;
       setActiveConvId(ref.id);
       void loadConversations();
       return ref.id;
-    } catch {
+    } catch (err) {
+      if (isQuotaExceededError(err)) markQuotaExceeded();
       return null;
     }
   };
@@ -641,13 +651,26 @@ export function UatAiView() {
     setMessages((prev) => [...prev, userMsg]);
     setSending(true);
 
-    try {
-      const convId = await ensureConversation(text);
-      if (convId) void persistMessage(convId, 'user', text, { modeId: selectedMode });
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 35_000);
 
-      const token = await getIdToken();
+    try {
+      // Never block AI replies on Firestore persistence when database is slow or quota-limited
+      const convPromise = ensureConversation(text).then((cid) => {
+        if (cid && !isQuotaExceededRecently()) {
+          void persistMessage(cid, 'user', text, { modeId: selectedMode });
+        }
+        return cid;
+      });
+
+      const token = await Promise.race([
+        getIdToken().catch(() => null),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 2500)),
+      ]);
+
       const res = await fetch('/api/v1/ai/chat', {
         method: 'POST',
+        signal: controller.signal,
         headers: {
           'Content-Type': 'application/json',
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
@@ -697,16 +720,25 @@ export function UatAiView() {
         createdAtLabel: formatTime(),
       };
       setMessages((prev) => [...prev, aiMsg]);
-      if (convId) {
-        void persistMessage(convId, 'assistant', data.reply, {
-          modeId: data.modeId || selectedMode,
-          citations: data.citations || [],
-          socialPostIds: socialPosts.map((sp) => sp.id),
-        });
-      }
+
+      void convPromise.then((convId) => {
+        if (convId && !isQuotaExceededRecently()) {
+          void persistMessage(convId, 'assistant', data.reply!, {
+            modeId: data.modeId || selectedMode,
+            citations: data.citations || [],
+            socialPostIds: socialPosts.map((sp) => sp.id),
+          });
+        }
+      });
     } catch (err) {
-      const errMsg =
-        err instanceof Error ? err.message : 'Unable to reach UAT AI right now.';
+      const isAbort = err instanceof DOMException && err.name === 'AbortError';
+      const errMsg = isAbort
+        ? aiLang === 'fr'
+          ? 'La réponse de UAT AI a pris trop de temps. Veuillez réessayer.'
+          : 'UAT AI took too long to respond. Please try again.'
+        : err instanceof Error
+          ? err.message
+          : 'Unable to reach UAT AI right now.';
       setLastError(errMsg);
       setMessages((prev) => [
         ...prev,
@@ -719,6 +751,7 @@ export function UatAiView() {
         },
       ]);
     } finally {
+      window.clearTimeout(timeoutId);
       setSending(false);
     }
   };

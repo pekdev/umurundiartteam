@@ -3,8 +3,8 @@ import {
   collection,
   doc,
   getDoc,
+  getDocs,
   limit,
-  onSnapshot,
   query,
   serverTimestamp,
   setDoc,
@@ -16,6 +16,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Eye,
+  RefreshCw,
   Search,
   ShieldAlert,
   UserCog,
@@ -34,8 +35,10 @@ import {
 } from '../lib/rbac';
 import {
   isQuotaExceededError,
+  isQuotaExceededRecently,
   markFirestoreHealthy,
   markQuotaExceeded,
+  readCache,
   readCacheStale,
   writeCache,
 } from '../lib/readCache';
@@ -146,43 +149,57 @@ export function AdminUsersPanel({ onChanged }: { onChanged?: () => void }) {
   const [statusReason, setStatusReason] = useState('');
   const [savingStatus, setSavingStatus] = useState(false);
 
-  // Live subscription so newly connected visitors and role changes appear directly
-  useEffect(() => {
-    const fallback = loadFallbackUsers(profile);
-    if (fallback.length > 0) {
-      setUsers((prev) => (prev.length === 0 ? fallback : prev));
-      setLoading(false);
-    } else {
-      void readSqliteCollection<MemberPublic>('members').then((sqList) => {
+  const [refreshing, setRefreshing] = useState(false);
+
+  const loadDirectory = async (force = false) => {
+    if (!force) {
+      const fresh = readCache<MemberPublic[]>('admin_users_v1', 15 * 60 * 1000);
+      if (fresh && fresh.length > 0) {
+        setUsers(fresh);
+        setLoading(false);
+        return;
+      }
+      const fallback = loadFallbackUsers(profile);
+      if (fallback.length > 0) {
+        setUsers((prev) => (prev.length === 0 ? fallback : prev));
+        setLoading(false);
+      } else {
+        const sqList = await readSqliteCollection<MemberPublic>('members');
         if (sqList.length > 0) {
           setUsers((prev) => (prev.length === 0 ? sqList : prev));
           setLoading(false);
         }
-      });
-    }
-
-    const q = query(collection(db, 'members'), limit(120));
-    const unsub = onSnapshot(
-      q,
-      (snap) => {
-        markFirestoreHealthy();
-        const list = snap.docs.map((d) => ({ id: d.id, ...(d.data() as MemberPublic) }));
-        list.sort((a, b) => {
-          const diff = toMillis(b.lastLoginAt) - toMillis(a.lastLoginAt);
-          return diff !== 0 ? diff : a.displayName.localeCompare(b.displayName);
-        });
-        setUsers(list);
-        writeCache('admin_users_v1', list);
-        void syncSqliteCollection('members', list);
-        setLoading(false);
-      },
-      (err) => {
-        if (isQuotaExceededError(err)) markQuotaExceeded();
-        const fb = loadFallbackUsers(profile);
-        if (fb.length > 0) setUsers(fb);
-        setLoading(false);
       }
-    );
+    }
+    if (isQuotaExceededRecently()) {
+      setLoading(false);
+      return;
+    }
+    if (force) setRefreshing(true);
+    try {
+      const snap = await getDocs(query(collection(db, 'members'), limit(50)));
+      markFirestoreHealthy();
+      const list = snap.docs.map((d) => ({ id: d.id, ...(d.data() as MemberPublic) }));
+      list.sort((a, b) => {
+        const diff = toMillis(b.lastLoginAt) - toMillis(a.lastLoginAt);
+        return diff !== 0 ? diff : a.displayName.localeCompare(b.displayName);
+      });
+      setUsers(list);
+      writeCache('admin_users_v1', list);
+      void syncSqliteCollection('members', list);
+    } catch (err) {
+      if (isQuotaExceededError(err)) markQuotaExceeded();
+      const fb = loadFallbackUsers(profile);
+      if (fb.length > 0) setUsers(fb);
+    } finally {
+      setLoading(false);
+      setRefreshing(false);
+    }
+  };
+
+  // Load directory once from cache/SQLite/bounded Firestore read; reacts locally to profile & cache sync events
+  useEffect(() => {
+    void loadDirectory(false);
 
     const onProfileUpdated = (ev: Event) => {
       const detail = (ev as CustomEvent<MemberPublic>).detail;
@@ -206,7 +223,6 @@ export function AdminUsersPanel({ onChanged }: { onChanged?: () => void }) {
     window.addEventListener('umurundi:profile-updated', onProfileUpdated);
     window.addEventListener(CACHE_SYNCED_EVENT, onCacheSynced);
     return () => {
-      unsub();
       window.removeEventListener('umurundi:profile-updated', onProfileUpdated);
       window.removeEventListener(CACHE_SYNCED_EVENT, onCacheSynced);
     };
@@ -545,6 +561,16 @@ export function AdminUsersPanel({ onChanged }: { onChanged?: () => void }) {
           <option value="inactive">Inactive</option>
           <option value="rejected">Rejected</option>
         </select>
+        <button
+          type="button"
+          onClick={() => void loadDirectory(true)}
+          disabled={refreshing}
+          className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-[#121314] text-sm hover:bg-neutral-50 dark:hover:bg-[#191B1E] disabled:opacity-50"
+          title={isFr ? 'Actualiser la liste' : 'Refresh directory'}
+        >
+          <RefreshCw className={`w-4 h-4 ${refreshing ? 'animate-spin' : ''}`} />
+          <span className="hidden sm:inline">{isFr ? 'Actualiser' : 'Refresh'}</span>
+        </button>
       </div>
 
       {/* Table */}

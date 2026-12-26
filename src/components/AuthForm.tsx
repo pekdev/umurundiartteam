@@ -237,6 +237,12 @@ export function AuthForm({ initialTab = 'signin' }: AuthFormProps) {
         Continue with Google
       </button>
 
+      {tab === 'signin' && (
+        <p className="text-[11px] text-neutral-500 text-center leading-relaxed">
+          Google accounts do not have a default password for security. You can set your own personal password in Profile &amp; Settings or via the Reset tab.
+        </p>
+      )}
+
       {tab === 'register' && (
         <p className="text-[11px] text-neutral-500 text-center leading-relaxed">
           New accounts start immediately as Authenticated Users so you can like, comment, follow, and submit content for review. Official Member and Artist badges are granted by leadership.

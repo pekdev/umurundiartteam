@@ -76,7 +76,7 @@ import {
   subscribeQuotaExceeded,
   writeCache,
 } from '../lib/readCache';
-import { writeSqliteSetting } from '../lib/sqliteDb';
+import { readSqliteSetting, writeSqliteSetting } from '../lib/sqliteDb';
 import type {
   AppView,
   BrandingSettings,
@@ -347,10 +347,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const refreshBranding = useCallback(async (force = false) => {
     if (!force) {
-      const cached = readCache<typeof DEFAULT_BRANDING>('branding_v1', 30 * 60 * 1000);
+      const cached = readCache<typeof DEFAULT_BRANDING>('branding_v1', 6 * 60 * 60 * 1000);
       if (cached) {
         setBranding(cached);
         return;
+      }
+      const fromSqlite = await readSqliteSetting<typeof DEFAULT_BRANDING>('branding');
+      if (fromSqlite) {
+        setBranding(fromSqlite);
       }
     }
     if (isQuotaExceededRecently()) return;
@@ -366,6 +370,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         };
         setBranding(next);
         writeCache('branding_v1', next);
+        void writeSqliteSetting('branding', next);
         if (typeof window !== 'undefined') {
           window.dispatchEvent(new CustomEvent('umurundi:branding-updated', { detail: next }));
         }
@@ -376,36 +381,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   useEffect(() => {
-    const unsub = onSnapshot(
-      doc(db, 'settings', 'branding'),
-      (snap) => {
-        markFirestoreHealthy();
-        if (snap.exists()) {
-          const data = snap.data() as BrandingSettings;
-          const next = {
-            orgName: data.orgName || DEFAULT_BRANDING.orgName,
-            tagline: data.tagline || DEFAULT_BRANDING.tagline,
-            logoUrl: data.logoUrl || DEFAULT_BRANDING.logoUrl,
-          };
-          setBranding(next);
-          writeCache('branding_v1', next);
-          void writeSqliteSetting('branding', next);
-          if (typeof window !== 'undefined') {
-            window.dispatchEvent(new CustomEvent('umurundi:branding-updated', { detail: next }));
-          }
-        }
-      },
-      (err) => {
-        if (isQuotaExceededError(err)) markQuotaExceeded();
-      }
-    );
-    return unsub;
-  }, []);
+    void refreshBranding();
+  }, [refreshBranding]);
 
   // Cached, bounded loader for dynamic RBAC roles (saves ~16+ live read units per mount)
   const refreshRoles = useCallback(async (force = false) => {
     if (!force) {
-      const cached = readCache<RoleDefinition[]>('roles_v1', 30 * 60 * 1000);
+      const cached = readCache<RoleDefinition[]>('roles_v1', 6 * 60 * 60 * 1000);
       if (cached && cached.length > 0) {
         setRoles(cached);
         return;
@@ -914,7 +896,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const q = query(
       collection(db, 'notifications'),
       where('recipientUid', '==', user.uid),
-      limit(25)
+      limit(15)
     );
     const unsub = onSnapshot(
       q,
@@ -1343,14 +1325,24 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     async (email: string): Promise<boolean> => {
       try {
         await sendPasswordResetEmail(auth, email.trim());
-        toast('Password reset link sent to your email.', 'success');
+        toast(
+          i18n.language === 'fr'
+            ? 'Lien envoyé ! Ouvrez uniquement le tout dernier e-mail (lien à usage unique, valable 1 h — vérifiez les spams).'
+            : 'Reset link sent! Open only the newest email (single-use link, expires in 1 hour — check spam).',
+          'success'
+        );
         return true;
       } catch {
-        toast('Could not send reset email. Check the address and try again.', 'error');
+        toast(
+          i18n.language === 'fr'
+            ? 'Impossible d’envoyer l’e-mail de réinitialisation. Vérifiez l’adresse et réessayez.'
+            : 'Could not send reset email. Check the address and try again.',
+          'error'
+        );
         return false;
       }
     },
-    [toast]
+    [i18n.language, toast]
   );
 
   const openComposer = useCallback((preset?: CreatePostPreset | null) => {

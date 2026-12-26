@@ -4,8 +4,23 @@ import { CalendarDays, Compass, Megaphone, Search, Users } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useApp } from '../context/AppContext';
 import { db } from '../lib/firebase';
+import {
+  isQuotaExceededError,
+  isQuotaExceededRecently,
+  markFirestoreHealthy,
+  markQuotaExceeded,
+  readCacheStale,
+} from '../lib/readCache';
+import { readSqliteCollection } from '../lib/sqliteDb';
 import type { AnnouncementItem, EventItem, MemberPublic, PostItem } from '../lib/types';
 import { Modal } from './Modal';
+
+interface CachedDashboard {
+  members?: MemberPublic[];
+  events?: EventItem[];
+  posts?: PostItem[];
+  announcements?: AnnouncementItem[];
+}
 
 export function GlobalSearchModal({ open, onClose }: { open: boolean; onClose: () => void }) {
   const { t } = useTranslation();
@@ -20,31 +35,89 @@ export function GlobalSearchModal({ open, onClose }: { open: boolean; onClose: (
   useEffect(() => {
     if (!open) return;
     let active = true;
+
     async function fetchIndex() {
       setLoading(true);
       try {
+        // 1. Read local SQLite and localStorage caches first (0 Firestore reads)
+        const [sqPosts, sqEvents, sqMembers, sqAnns] = await Promise.all([
+          readSqliteCollection<PostItem>('posts'),
+          readSqliteCollection<EventItem>('events'),
+          readSqliteCollection<MemberPublic>('members'),
+          readSqliteCollection<AnnouncementItem>('announcements'),
+        ]);
+
+        const dashCache =
+          readCacheStale<CachedDashboard>(
+            isAdmin ? 'dashboard_admin' : user ? 'dashboard_member' : 'dashboard_public'
+          ) || readCacheStale<CachedDashboard>('dashboard_public');
+
+        const localPosts =
+          sqPosts.length > 0
+            ? sqPosts
+            : readCacheStale<PostItem[]>('community_posts_v1') || dashCache?.posts || [];
+        const localEvents =
+          sqEvents.length > 0
+            ? sqEvents
+            : readCacheStale<EventItem[]>('events_v1') || dashCache?.events || [];
+        const localMembers =
+          sqMembers.length > 0
+            ? sqMembers
+            : readCacheStale<MemberPublic[]>(isAdmin ? 'members_all_v1' : 'members_public_v1') ||
+              dashCache?.members ||
+              [];
+        const localAnns = sqAnns.length > 0 ? sqAnns : dashCache?.announcements || [];
+
+        const filterMembers = (list: MemberPublic[]) =>
+          isAdmin ? list : list.filter((m) => m.status === 'active');
+        const filterPosts = (list: PostItem[]) =>
+          user ? list : list.filter((p) => p.visibility === 'public');
+        const filterEvents = (list: EventItem[]) =>
+          user ? list : list.filter((e) => e.visibility === 'public');
+        const filterAnns = (list: AnnouncementItem[]) =>
+          user ? list : list.filter((a) => a.audience === 'public');
+
+        const pLocal = filterPosts(localPosts);
+        const eLocal = filterEvents(localEvents);
+        const mLocal = filterMembers(localMembers);
+        const aLocal = filterAnns(localAnns);
+
+        if (!active) return;
+        setPosts(pLocal);
+        setEvents(eLocal);
+        setMembers(mLocal);
+        setAnnouncements(aLocal);
+
+        const hasLocalData =
+          pLocal.length > 0 || eLocal.length > 0 || mLocal.length > 0 || aLocal.length > 0;
+        if (hasLocalData || isQuotaExceededRecently()) {
+          return;
+        }
+
+        // 2. Fallback to small bounded Firestore queries only if all local caches are empty
         const [pSnap, eSnap, mSnap, aSnap] = await Promise.all([
           getDocs(
             user
-              ? query(collection(db, 'posts'), limit(30))
-              : query(collection(db, 'posts'), where('visibility', '==', 'public'), limit(30))
+              ? query(collection(db, 'posts'), limit(10))
+              : query(collection(db, 'posts'), where('visibility', '==', 'public'), limit(10))
           ),
           getDocs(
             user
-              ? query(collection(db, 'events'), limit(30))
-              : query(collection(db, 'events'), where('visibility', '==', 'public'), limit(30))
+              ? query(collection(db, 'events'), limit(10))
+              : query(collection(db, 'events'), where('visibility', '==', 'public'), limit(10))
           ),
           getDocs(
             isAdmin
-              ? query(collection(db, 'members'), limit(40))
-              : query(collection(db, 'members'), where('status', '==', 'active'), limit(40))
+              ? query(collection(db, 'members'), limit(10))
+              : query(collection(db, 'members'), where('status', '==', 'active'), limit(10))
           ),
           getDocs(
             user
-              ? query(collection(db, 'announcements'), limit(20))
-              : query(collection(db, 'announcements'), where('audience', '==', 'public'), limit(20))
+              ? query(collection(db, 'announcements'), limit(10))
+              : query(collection(db, 'announcements'), where('audience', '==', 'public'), limit(10))
           ),
         ]);
+        markFirestoreHealthy();
         if (!active) return;
         setPosts(pSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<PostItem, 'id'>) })));
         setEvents(eSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<EventItem, 'id'>) })));
@@ -53,11 +126,13 @@ export function GlobalSearchModal({ open, onClose }: { open: boolean; onClose: (
           aSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<AnnouncementItem, 'id'>) }))
         );
       } catch (err) {
-        console.error(err);
+        if (isQuotaExceededError(err)) markQuotaExceeded();
+        else console.error(err);
       } finally {
         if (active) setLoading(false);
       }
     }
+
     void fetchIndex();
     return () => {
       active = false;

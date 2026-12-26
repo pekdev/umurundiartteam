@@ -98,7 +98,7 @@ export function AboutView() {
 
   const loadAbout = async (force = false) => {
     if (!force) {
-      const fresh = readCache<EditableAbout>('about_settings_v1', 5 * 60 * 1000);
+      const fresh = readCache<EditableAbout>('about_settings_v1', 30 * 60 * 1000);
       if (fresh) {
         setAbout({ ...DEFAULT_ABOUT_SETTINGS, ...fresh });
         return;
@@ -143,7 +143,7 @@ export function AboutView() {
 
   const loadTeam = async (force = false) => {
     if (!force) {
-      const fresh = readCache<AboutMember[]>('about_members_v1', 5 * 60 * 1000);
+      const fresh = readCache<AboutMember[]>('about_members_v1', 30 * 60 * 1000);
       if (fresh) {
         setTeam(fresh);
         setLoadingTeam(false);
@@ -162,7 +162,7 @@ export function AboutView() {
     setLoadingTeam(true);
     try {
       const snap = await getDocs(
-        query(collection(db, 'about_members'), orderBy('displayOrder', 'asc'), limit(60))
+        query(collection(db, 'about_members'), orderBy('displayOrder', 'asc'), limit(30))
       );
       const list = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<AboutMember, 'id'>) }));
       setTeam(list);

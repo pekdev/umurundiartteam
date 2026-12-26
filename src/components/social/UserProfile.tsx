@@ -243,13 +243,13 @@ export function UserProfile({ member, compact = false }: UserProfileProps) {
               ? ['public', 'members', 'department', 'private']
               : ['public', 'members', 'department']
           ),
-          limit(80)
+          limit(30)
         )
       : query(
           collection(db, 'posts'),
           where('authorUid', '==', member.uid),
           where('visibility', '==', 'public'),
-          limit(40)
+          limit(20)
         );
 
     const unsub = onSnapshot(

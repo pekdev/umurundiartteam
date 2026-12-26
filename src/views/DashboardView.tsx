@@ -210,23 +210,23 @@ export function DashboardView() {
 
       try {
         const membersQ = isAdmin
-          ? query(collection(db, 'members'), limit(40))
-          : query(collection(db, 'members'), where('status', '==', 'active'), limit(40));
+          ? query(collection(db, 'members'), limit(24))
+          : query(collection(db, 'members'), where('status', '==', 'active'), limit(24));
 
         const eventsQ = user
-          ? query(collection(db, 'events'), orderBy('date', 'asc'), limit(20))
+          ? query(collection(db, 'events'), orderBy('date', 'asc'), limit(12))
           : query(
               collection(db, 'events'),
               where('visibility', '==', 'public'),
-              limit(20)
+              limit(12)
             );
 
         const postsQ = user
-          ? query(collection(db, 'posts'), orderBy('createdAt', 'desc'), limit(24))
+          ? query(collection(db, 'posts'), orderBy('createdAt', 'desc'), limit(12))
           : query(
               collection(db, 'posts'),
               where('visibility', '==', 'public'),
-              limit(24)
+              limit(12)
             );
 
         const annQ = user
@@ -250,7 +250,7 @@ export function DashboardView() {
         let ptCount = 0;
         if (user) {
           const [prSnap, ptCnt] = await Promise.all([
-            getDocs(query(collection(db, 'projects'), limit(20))).catch(() => null),
+            getDocs(query(collection(db, 'projects'), limit(12))).catch(() => null),
             getCountFromServer(collection(db, 'partners')).catch(() => null),
           ]);
           if (prSnap) {
@@ -372,7 +372,7 @@ export function DashboardView() {
     async function hydrateAndSync() {
       // 1. Read instant offline-first snapshot from local PWA SQLite database
       const sqliteSnap = await readDashboardSnapshotFromSqlite(currentScope);
-      const fresh = readCache<DashboardCachePayload>(cacheKey, 5 * 60 * 1000);
+      const fresh = readCache<DashboardCachePayload>(cacheKey, 30 * 60 * 1000);
       const stale = fresh || readCacheStale<DashboardCachePayload>(cacheKey);
 
       if (!active) return;
@@ -435,7 +435,7 @@ export function DashboardView() {
       }
 
       const sqliteIsFresh =
-        sqliteSnap?.lastSyncedAt && Date.now() - sqliteSnap.lastSyncedAt < 5 * 60 * 1000;
+        sqliteSnap?.lastSyncedAt && Date.now() - sqliteSnap.lastSyncedAt < 30 * 60 * 1000;
 
       // Skip remote Firestore read if local SQLite/cache is fresh, offline, or quota-cooled
       if (sqliteIsFresh || fresh || !isOnline || isQuotaExceededRecently()) {

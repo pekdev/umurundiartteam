@@ -43,7 +43,14 @@ import { resetCacheAndSyncFirebase } from '../lib/cacheReset';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import { compressImageFile } from '../lib/mediaUpload';
 import { TEST_NOTIFICATION_SCENARIOS } from '../lib/pushNotifications';
-import { isQuotaExceededError, isQuotaExceededRecently, markFirestoreHealthy, markQuotaExceeded } from '../lib/readCache';
+import {
+  isQuotaExceededError,
+  isQuotaExceededRecently,
+  markFirestoreHealthy,
+  markQuotaExceeded,
+  readCache,
+  writeCache,
+} from '../lib/readCache';
 import { seedClubSampleData } from '../lib/seedData';
 import { notifyLocalRecordDeleted } from '../lib/sqliteDb';
 import type {
@@ -140,8 +147,17 @@ export function AdminView() {
     setLogoUrl(branding.logoUrl);
   }, [branding.orgName, branding.tagline, branding.logoUrl]);
 
-  const load = async () => {
+  const loadedTabsRef = useRef<Set<string>>(new Set());
+
+  const loadCounts = async (force = false) => {
     if (!hasAdminAccess || isQuotaExceededRecently()) return;
+    if (!force) {
+      const cachedCounts = readCache<typeof counts>('admin_counts_v1', 10 * 60 * 1000);
+      if (cachedCounts) {
+        setCounts(cachedCounts);
+        return;
+      }
+    }
     try {
       const [mC, pC, eC, rC] = await Promise.all([
         getCountFromServer(collection(db, 'members')),
@@ -153,26 +169,36 @@ export function AdminView() {
             )
           : Promise.resolve(null),
       ]);
-      setCounts({
+      const next = {
         members: mC.data().count,
         posts: pC.data().count,
         events: eC.data().count,
         requests: rC ? rC.data().count : 0,
-      });
+      };
+      setCounts(next);
+      writeCache('admin_counts_v1', next);
+    } catch (error) {
+      if (isQuotaExceededError(error)) markQuotaExceeded();
+      else handleFirestoreError(error, OperationType.GET, 'admin-overview');
+    }
+  };
 
-      if (canApprovals) {
+  const loadTabData = async (targetTab: AdminTab, force = false) => {
+    if (!hasAdminAccess || isQuotaExceededRecently()) return;
+    if (!force && loadedTabsRef.current.has(targetTab)) return;
+    try {
+      if (targetTab === 'approvals' && canApprovals) {
         const rSnap = await getDocs(
-          query(collection(db, 'membershipRequests'), where('status', '==', 'pending'), limit(40))
+          query(collection(db, 'membershipRequests'), where('status', '==', 'pending'), limit(25))
         );
         setPendingReqs(
           rSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<MembershipRequest, 'id'>) }))
         );
-      }
-
-      if (canModerate) {
+        loadedTabsRef.current.add('approvals');
+      } else if (targetTab === 'moderation' && canModerate) {
         const [pSnap, repSnap] = await Promise.all([
-          getDocs(query(collection(db, 'posts'), limit(30))),
-          getDocs(query(collection(db, 'content_reports'), limit(40))).catch(() => null),
+          getDocs(query(collection(db, 'posts'), limit(20))),
+          getDocs(query(collection(db, 'content_reports'), limit(20))).catch(() => null),
         ]);
         setRecentPosts(pSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<PostItem, 'id'>) })));
         if (repSnap) {
@@ -183,12 +209,11 @@ export function AdminView() {
           reps.sort((a, b) => (b.createdAt?.toMillis?.() || 0) - (a.createdAt?.toMillis?.() || 0));
           setContentReports(reps);
         }
-      }
-
-      if (canAudit) {
+        loadedTabsRef.current.add('moderation');
+      } else if (targetTab === 'audit' && canAudit) {
         const [aSnap, hSnap] = await Promise.all([
-          getDocs(query(collection(db, 'auditLogs'), limit(80))),
-          getDocs(query(collection(db, 'account_status_history'), limit(60))),
+          getDocs(query(collection(db, 'auditLogs'), limit(30))),
+          getDocs(query(collection(db, 'account_status_history'), limit(25))),
         ]);
         const logs = aSnap.docs.map((d) => ({
           id: d.id,
@@ -203,16 +228,25 @@ export function AdminView() {
         }));
         hist.sort((a, b) => (b.createdAt?.toMillis?.() || 0) - (a.createdAt?.toMillis?.() || 0));
         setStatusHistory(hist);
+        loadedTabsRef.current.add('audit');
       }
     } catch (error) {
       if (isQuotaExceededError(error)) markQuotaExceeded();
-      else handleFirestoreError(error, OperationType.GET, 'admin-overview');
+      else handleFirestoreError(error, OperationType.GET, `admin-${targetTab}`);
     }
   };
 
+  const load = async (force = true) => {
+    await Promise.all([loadCounts(force), loadTabData(tab, force)]);
+  };
+
   useEffect(() => {
-    void load();
-  }, [hasAdminAccess, canApprovals, canModerate, canAudit]);
+    void loadCounts(false);
+  }, [hasAdminAccess, canApprovals]);
+
+  useEffect(() => {
+    void loadTabData(tab, false);
+  }, [tab, hasAdminAccess, canApprovals, canModerate, canAudit]);
 
   const filteredAudit = useMemo(() => {
     const q = auditSearch.trim().toLowerCase();

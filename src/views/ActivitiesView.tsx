@@ -88,7 +88,7 @@ export function ActivitiesView() {
 
   const loadEvents = async (force = false) => {
     if (!force) {
-      const fresh = readCache<EventItem[]>('events_v1', 5 * 60 * 1000);
+      const fresh = readCache<EventItem[]>('events_v1', 30 * 60 * 1000);
       if (fresh) {
         setEvents(fresh);
         setLoading(false);
@@ -102,8 +102,8 @@ export function ActivitiesView() {
     setLoading(true);
     try {
       const q = user
-        ? query(collection(db, 'events'), orderBy('date', 'asc'), limit(40))
-        : query(collection(db, 'events'), where('visibility', '==', 'public'), limit(40));
+        ? query(collection(db, 'events'), orderBy('date', 'asc'), limit(25))
+        : query(collection(db, 'events'), where('visibility', '==', 'public'), limit(25));
       const snap = await getDocs(q);
       markFirestoreHealthy();
       const list = snap.docs.map((d) => ({

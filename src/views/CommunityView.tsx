@@ -44,7 +44,7 @@ import {
   setCachedLikedIds,
   writeCache,
 } from '../lib/readCache';
-import { notifyLocalRecordDeleted } from '../lib/sqliteDb';
+import { notifyLocalRecordDeleted, readSqliteCollection } from '../lib/sqliteDb';
 import type { AnnouncementItem, EventItem, MemberPublic, PostItem } from '../lib/types';
 
 type FeedFilter =
@@ -181,7 +181,7 @@ export function CommunityView() {
       collection(db, 'posts'),
       where('authorUid', '==', user.uid),
       where('visibility', '==', 'private'),
-      limit(20)
+      limit(10)
     );
     const unsub = onSnapshot(
       q,
@@ -193,22 +193,64 @@ export function CommunityView() {
     return unsub;
   }, [user]);
 
-  // Load right-rail widgets & member directory (cached to protect Firestore read quota)
+  // Load right-rail widgets & member directory (reuse dashboard/SQLite cache first to save reads)
   useEffect(() => {
     let active = true;
-    const cached = readCache<{
-      events: EventItem[];
-      announcements: AnnouncementItem[];
-      members: MemberPublic[];
-    }>('community_sidebar_v1', 5 * 60 * 1000);
-    if (cached) {
-      setUpcomingEvents(cached.events || []);
-      setAnnouncements(cached.announcements || []);
-      setMembersDir(cached.members || []);
-      return;
-    }
-    if (isQuotaExceededRecently()) return;
     async function loadSidebar() {
+      const cached = readCache<{
+        events: EventItem[];
+        announcements: AnnouncementItem[];
+        members: MemberPublic[];
+      }>('community_sidebar_v1', 30 * 60 * 1000);
+      if (cached) {
+        setUpcomingEvents(cached.events || []);
+        setAnnouncements(cached.announcements || []);
+        setMembersDir(cached.members || []);
+        return;
+      }
+
+      // Reuse already-cached dashboard or SQLite records (0 Firestore reads)
+      const dash =
+        readCacheStale<{
+          events?: EventItem[];
+          announcements?: AnnouncementItem[];
+          members?: MemberPublic[];
+        }>(user ? 'dashboard_member' : 'dashboard_public') ||
+        readCacheStale<{
+          events?: EventItem[];
+          announcements?: AnnouncementItem[];
+          members?: MemberPublic[];
+        }>('dashboard_public');
+
+      if (dash && (dash.events?.length || dash.announcements?.length || dash.members?.length)) {
+        const events = (dash.events || []).slice(0, 4);
+        const anns = (dash.announcements || []).slice(0, 3);
+        const members = (dash.members || []).slice(0, 24);
+        if (!active) return;
+        setUpcomingEvents(events);
+        setAnnouncements(anns);
+        setMembersDir(members);
+        writeCache('community_sidebar_v1', { events, announcements: anns, members });
+        return;
+      }
+
+      const [sqEvents, sqAnns, sqMembers] = await Promise.all([
+        readSqliteCollection<EventItem>('events'),
+        readSqliteCollection<AnnouncementItem>('announcements'),
+        readSqliteCollection<MemberPublic>('members'),
+      ]);
+      if (!active) return;
+      if (sqEvents.length || sqAnns.length || sqMembers.length) {
+        const events = sqEvents.slice(0, 4);
+        const anns = sqAnns.slice(0, 3);
+        const members = sqMembers.filter((m) => m.status === 'active').slice(0, 24);
+        setUpcomingEvents(events);
+        setAnnouncements(anns);
+        setMembersDir(members);
+        return;
+      }
+
+      if (isQuotaExceededRecently()) return;
       try {
         const [eSnap, aSnap, mSnap] = await Promise.all([
           getDocs(
@@ -227,7 +269,7 @@ export function CommunityView() {
               limit(3)
             )
           ).catch(() => null),
-          getDocs(query(collection(db, 'members'), where('status', '==', 'active'), limit(24))).catch(
+          getDocs(query(collection(db, 'members'), where('status', '==', 'active'), limit(16))).catch(
             () => null
           ),
         ]);
@@ -255,7 +297,7 @@ export function CommunityView() {
     return () => {
       active = false;
     };
-  }, []);
+  }, [user]);
 
   // Load bookmarks for current user
   useEffect(() => {
@@ -264,7 +306,7 @@ export function CommunityView() {
       return;
     }
     if (isQuotaExceededRecently()) return;
-    const q = query(collection(db, 'bookmarks'), where('userUid', '==', user.uid), limit(60));
+    const q = query(collection(db, 'bookmarks'), where('userUid', '==', user.uid), limit(30));
     const unsub = onSnapshot(
       q,
       (snap) => {

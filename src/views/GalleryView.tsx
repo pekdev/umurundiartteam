@@ -71,7 +71,7 @@ export function GalleryView() {
 
   const load = async (force = false) => {
     if (!force) {
-      const fresh = readCache<GalleryItem[]>('gallery_v1', 5 * 60 * 1000);
+      const fresh = readCache<GalleryItem[]>('gallery_v1', 30 * 60 * 1000);
       if (fresh) {
         setItems(fresh);
         setLoading(false);
@@ -90,7 +90,7 @@ export function GalleryView() {
     setLoading(true);
     try {
       const snap = await getDocs(
-        query(collection(db, 'gallery'), orderBy('createdAt', 'desc'), limit(36))
+        query(collection(db, 'gallery'), orderBy('createdAt', 'desc'), limit(24))
       );
       const list = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<GalleryItem, 'id'>) }));
       markFirestoreHealthy();
@@ -107,8 +107,8 @@ export function GalleryView() {
 
   useEffect(() => {
     void load();
-    // Pull custom showcase cards from settings/about if cached or available
-    const cachedAbout = readCache<Partial<AboutSettings>>('about_settings_v1', 10 * 60 * 1000);
+    // Pull custom showcase cards from settings/about if cached or available (30m TTL)
+    const cachedAbout = readCache<Partial<AboutSettings>>('about_settings_v1', 30 * 60 * 1000);
     if (cachedAbout?.showcaseItems?.length) {
       setShowcaseItems(cachedAbout.showcaseItems);
     } else if (!isQuotaExceededRecently()) {
@@ -134,22 +134,50 @@ export function GalleryView() {
     };
     window.addEventListener('umurundi:about-updated', onAboutUpdated);
 
-    const unsub = onSnapshot(
-      query(collection(db, 'posts'), where('visibility', '==', 'public'), orderBy('createdAt', 'desc'), limit(12)),
-      (snap) => {
+    // Load featured photo posts from local cache/SQLite first instead of a live posts listener
+    let active = true;
+    const loadFeaturedPosts = async () => {
+      const filterMedia = (list: PostItem[]) =>
+        list
+          .filter(
+            (p) =>
+              p.visibility === 'public' &&
+              (Boolean(p.imageUrl) || (p.mediaUrls && p.mediaUrls.length > 0))
+          )
+          .slice(0, 6);
+
+      const cachedPosts = readCacheStale<PostItem[]>('community_posts_v1');
+      if (cachedPosts && cachedPosts.length > 0) {
+        if (active) setFeedPosts(filterMedia(cachedPosts));
+        return;
+      }
+      const sqPosts = await readSqliteCollection<PostItem>('posts');
+      if (sqPosts.length > 0) {
+        if (active) setFeedPosts(filterMedia(sqPosts));
+        return;
+      }
+      if (isQuotaExceededRecently()) return;
+      try {
+        const snap = await getDocs(
+          query(
+            collection(db, 'posts'),
+            where('visibility', '==', 'public'),
+            orderBy('createdAt', 'desc'),
+            limit(10)
+          )
+        );
         markFirestoreHealthy();
-        const list = snap.docs
-          .map((d) => ({ id: d.id, ...(d.data() as Omit<PostItem, 'id'>) }))
-          .filter((p) => Boolean(p.imageUrl) || (p.mediaUrls && p.mediaUrls.length > 0));
-        setFeedPosts(list.slice(0, 6));
-      },
-      (err) => {
+        const list = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<PostItem, 'id'>) }));
+        if (active) setFeedPosts(filterMedia(list));
+      } catch (err) {
         if (isQuotaExceededError(err)) markQuotaExceeded();
       }
-    );
+    };
+    void loadFeaturedPosts();
+
     return () => {
+      active = false;
       window.removeEventListener('umurundi:about-updated', onAboutUpdated);
-      unsub();
     };
   }, []);
 
@@ -161,8 +189,9 @@ export function GalleryView() {
       return;
     }
     setLikedIds(getCachedLikedIds(user.uid));
+    if (isQuotaExceededRecently()) return;
     const unsubBm = onSnapshot(
-      query(collection(db, 'bookmarks'), where('userUid', '==', user.uid), limit(100)),
+      query(collection(db, 'bookmarks'), where('userUid', '==', user.uid), limit(30)),
       (snap) => setBookmarkedIds(new Set(snap.docs.map((d) => String(d.data().postId || '')))),
       (err) => {
         if (isQuotaExceededError(err)) markQuotaExceeded();

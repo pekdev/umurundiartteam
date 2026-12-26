@@ -3,6 +3,7 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { GlobalLightbox, Modal, ToastContainer } from './components/Modal';
 import { AppShell } from './components/Navigation';
 import { PushAlertBanner } from './components/PushAlertBanner';
+import { SeoManager } from './components/SeoManager';
 import { CreatePost } from './components/social/CreatePost';
 import { AppProvider, useApp } from './context/AppContext';
 import { AboutView } from './views/AboutView';
@@ -102,6 +103,7 @@ function MainRouter() {
 
   return (
     <>
+      <SeoManager />
       <AppShell>{renderView()}</AppShell>
       <CreatePost open={composerOpen} onClose={closeComposer} preset={composerPreset} />
       <Modal
