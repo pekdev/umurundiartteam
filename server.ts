@@ -26,6 +26,7 @@ import {
   type VerifiedFirebaseUser,
 } from './server/auth.ts';
 import { FirestoreRestClient, type FsDoc } from './server/firestoreRest.ts';
+import { registerSqlRoutes } from './server/sqlRoutes.ts';
 import {
   chunkText,
   cosineSimilarity,
@@ -323,6 +324,9 @@ async function startServer() {
     }
     next();
   });
+
+  // --- Cloud SQL (PostgreSQL) REST & Offline SQLite Sync Routes ---
+  registerSqlRoutes(app);
 
   // --- Auth & Permissions Snapshot ---
   app.get('/api/v1/auth/me', requireAuth, async (req, res) => {

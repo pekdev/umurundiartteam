@@ -24,6 +24,7 @@ import {
   syncSqliteCollection,
   writeSqliteSetting,
 } from './sqliteDb';
+import { pullSqlSnapshotToSqlite, pushSqliteToCloudSql } from './sqlSync';
 import type {
   AboutMember,
   AboutSettings,
@@ -80,9 +81,8 @@ function restoreLocalCache(backup: Map<string, string>): void {
 }
 
 /**
- * One-click cache reset with fresh Firebase synchronization and robust offline fallback.
- * Snapshots existing local cache first; only replaces localStorage & SQLite once fresh
- * Firebase data arrives. On offline/quota/network errors, preserves offline storage intact.
+ * One-click cache reset syncing Cloud SQL (PostgreSQL) with local SQLite offline storage.
+ * Falls back cleanly to existing cached data if offline or unreachable.
  */
 export async function resetCacheAndSyncFirebase(opts?: {
   hasUser?: boolean;
@@ -100,6 +100,59 @@ export async function resetCacheAndSyncFirebase(opts?: {
   clearQuotaExceeded();
 
   try {
+    // 1. Sync from Cloud SQL (PostgreSQL) -> local SQLite first (0 Firestore reads)
+    const sqlSnap = await pullSqlSnapshotToSqlite(scope);
+    const sqlHasData =
+      sqlSnap &&
+      (sqlSnap.members.length > 0 ||
+        sqlSnap.posts.length > 0 ||
+        sqlSnap.events.length > 0 ||
+        sqlSnap.announcements.length > 0 ||
+        sqlSnap.projects.length > 0 ||
+        sqlSnap.gallery.length > 0);
+
+    if (sqlSnap && sqlHasData) {
+      const payload = {
+        members: sqlSnap.members,
+        events: sqlSnap.events,
+        posts: sqlSnap.posts,
+        announcements: sqlSnap.announcements,
+        projects: sqlSnap.projects,
+        projectsCount: sqlSnap.projects.length,
+        partnersCount: 0,
+      };
+      writeCache(`dashboard_${scope}`, payload);
+      if (sqlSnap.gallery.length > 0) writeCache('gallery_v1', sqlSnap.gallery);
+      if (sqlSnap.about_members.length > 0) writeCache('about_members_v1', sqlSnap.about_members);
+      if (sqlSnap.settings.branding) writeCache('branding_v1', sqlSnap.settings.branding);
+      if (sqlSnap.settings.about) writeCache('about_settings_v1', sqlSnap.settings.about);
+
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent(CACHE_SYNCED_EVENT, {
+            detail: { scope, payload, syncedAt: sqlSnap.syncedAt },
+          })
+        );
+      }
+
+      return {
+        status: 'synced',
+        counts: {
+          members: sqlSnap.members.length,
+          posts: sqlSnap.posts.length,
+          events: sqlSnap.events.length,
+          announcements: sqlSnap.announcements.length,
+          projects: sqlSnap.projects.length,
+        },
+      };
+    }
+
+    // Seed Cloud SQL from existing local SQLite offline data when signed in
+    if (hasUser) {
+      await pushSqliteToCloudSql();
+    }
+
+    // 2. Secondary fallback to Firestore to hydrate Cloud SQL + local SQLite
     const membersQ = isAdmin
       ? query(collection(db, 'members'), limit(40))
       : query(collection(db, 'members'), where('status', '==', 'active'), limit(40));
@@ -204,6 +257,9 @@ export async function resetCacheAndSyncFirebase(opts?: {
     });
     if (galleryItems.length > 0) await syncSqliteCollection('gallery', galleryItems);
     if (aboutMembers.length > 0) await syncSqliteCollection('about_members', aboutMembers);
+    if (hasUser) {
+      void pushSqliteToCloudSql();
+    }
 
     markFirestoreHealthy();
 
