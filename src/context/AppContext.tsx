@@ -39,6 +39,7 @@ import {
   db,
   googleProvider,
   handleFirestoreError,
+  isFirestoreOfflineError,
   OperationType,
   SUPER_ADMIN_EMAIL,
 } from '../lib/firebase';
@@ -76,7 +77,7 @@ import {
   subscribeQuotaExceeded,
   writeCache,
 } from '../lib/readCache';
-import { readSqliteSetting, writeSqliteSetting } from '../lib/sqliteDb';
+import { readSqliteCollection, readSqliteSetting, writeSqliteSetting } from '../lib/sqliteDb';
 import type {
   AppView,
   BrandingSettings,
@@ -1000,27 +1001,65 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         setAdminDocRole('super_admin');
       }
 
-      if (isQuotaExceededRecently()) {
-        if (!cachedProfile) {
-          setProfile({
-            uid: firebaseUser.uid,
-            displayName: firebaseUser.displayName || 'Umurundi Member',
-            memberCode: `UAT-2027-${firebaseUser.uid.slice(0, 5).toUpperCase()}`,
-            role: superAdminBootstrap ? 'super_admin' : 'member',
-            roleSlugs: [superAdminBootstrap ? 'super_admin' : 'member'],
-            status: 'active',
-            department: superAdminBootstrap ? 'Administration' : 'Slam & Poetry',
-            discipline: superAdminBootstrap ? 'Performing arts' : 'Slam',
-            bio: '',
-            photoUrl:
-              firebaseUser.photoURL && firebaseUser.photoURL.startsWith('https://')
-                ? firebaseUser.photoURL
-                : BRAND_ASSETS.logo,
-            isArtist: true,
-            isFeatured: superAdminBootstrap,
-            joinedDate: new Date().toISOString().slice(0, 10),
-          });
+      const applyOfflineProfileFallback = async () => {
+        if (cachedProfile) return;
+        try {
+          const localMembers = await readSqliteCollection<MemberPublic>('members');
+          const match = localMembers.find(
+            (m) => m.uid === firebaseUser.uid || m.id === firebaseUser.uid
+          );
+          if (match) {
+            setProfile(match);
+            writeCache(`member_profile_${firebaseUser.uid}`, match);
+            return;
+          }
+        } catch {
+          // ignore local SQLite read error
         }
+        if (typeof navigator !== 'undefined' && navigator.onLine) {
+          try {
+            const token = await firebaseUser.getIdToken();
+            const res = await fetch('/api/v1/sql/collection/members', {
+              headers: { Authorization: `Bearer ${token}` },
+            });
+            if (res.ok) {
+              const data = (await res.json()) as { items?: MemberPublic[] };
+              const sqlMatch = (data.items || []).find(
+                (m) => m.uid === firebaseUser.uid || m.id === firebaseUser.uid
+              );
+              if (sqlMatch) {
+                setProfile(sqlMatch);
+                writeCache(`member_profile_${firebaseUser.uid}`, sqlMatch);
+                return;
+              }
+            }
+          } catch {
+            // ignore Cloud SQL fallback error
+          }
+        }
+        setProfile({
+          uid: firebaseUser.uid,
+          displayName: firebaseUser.displayName || 'Umurundi Member',
+          memberCode: `UAT-2027-${firebaseUser.uid.slice(0, 5).toUpperCase()}`,
+          role: superAdminBootstrap ? 'super_admin' : 'member',
+          roleSlugs: [superAdminBootstrap ? 'super_admin' : 'member'],
+          status: 'active',
+          department: superAdminBootstrap ? 'Administration' : 'Slam & Poetry',
+          discipline: superAdminBootstrap ? 'Performing arts' : 'Slam',
+          bio: '',
+          photoUrl:
+            firebaseUser.photoURL && firebaseUser.photoURL.startsWith('https://')
+              ? firebaseUser.photoURL
+              : BRAND_ASSETS.logo,
+          isArtist: true,
+          isFeatured: superAdminBootstrap,
+          joinedDate: new Date().toISOString().slice(0, 10),
+        });
+      };
+
+      const browserOffline = typeof navigator !== 'undefined' && !navigator.onLine;
+      if (isQuotaExceededRecently() || browserOffline) {
+        await applyOfflineProfileFallback();
         return;
       }
 
@@ -1034,6 +1073,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         } catch (err) {
           if (isQuotaExceededError(err)) {
             markQuotaExceeded();
+            await applyOfflineProfileFallback();
+            return;
+          }
+          if (isFirestoreOfflineError(err)) {
+            await applyOfflineProfileFallback();
             return;
           }
           docRole = null;
@@ -1048,6 +1092,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       } catch (error) {
         if (isQuotaExceededError(error)) {
           markQuotaExceeded();
+          await applyOfflineProfileFallback();
+          return;
+        }
+        if (isFirestoreOfflineError(error)) {
+          await applyOfflineProfileFallback();
           return;
         }
         handleFirestoreError(error, OperationType.GET, `members/${firebaseUser.uid}`);
@@ -1110,6 +1159,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         } catch (error) {
           if (isQuotaExceededError(error)) {
             markQuotaExceeded();
+            await applyOfflineProfileFallback();
+            return;
+          }
+          if (isFirestoreOfflineError(error)) {
+            await applyOfflineProfileFallback();
             return;
           }
           handleFirestoreError(error, OperationType.WRITE, `members/${firebaseUser.uid}`);

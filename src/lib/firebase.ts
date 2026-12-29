@@ -1,16 +1,49 @@
 import { initializeApp } from 'firebase/app';
 import { getAuth, GoogleAuthProvider } from 'firebase/auth';
-import { getFirestore } from 'firebase/firestore';
+import { getFirestore, initializeFirestore, type Firestore } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 import { isQuotaExceededError, markQuotaExceeded } from './readCache';
 
 const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+
+function createFirestoreInstance(): Firestore {
+  try {
+    return initializeFirestore(
+      app,
+      {
+        experimentalAutoDetectLongPolling: true,
+      },
+      firebaseConfig.firestoreDatabaseId
+    );
+  } catch {
+    return getFirestore(app, firebaseConfig.firestoreDatabaseId);
+  }
+}
+
+export const db = createFirestoreInstance();
 export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
 export const SUPER_ADMIN_EMAIL = 'pequenakiduga1@gmail.com';
+
+export function isFirestoreOfflineError(error: unknown): boolean {
+  if (!error) return false;
+  if (typeof navigator !== 'undefined' && !navigator.onLine) return true;
+  const errObj = error as { code?: string; message?: string; name?: string };
+  const code = String(errObj?.code || '').toLowerCase();
+  const msg =
+    error instanceof Error
+      ? `${error.name} ${error.message}`.toLowerCase()
+      : String(error).toLowerCase();
+  return (
+    code === 'unavailable' ||
+    code === 'network-request-failed' ||
+    msg.includes('client is offline') ||
+    msg.includes('failed to get document because the client is offline') ||
+    msg.includes('could not reach cloud firestore backend')
+  );
+}
 
 export enum OperationType {
   CREATE = 'create',
@@ -45,6 +78,10 @@ export function handleFirestoreError(
 ): void {
   if (isQuotaExceededError(error)) {
     markQuotaExceeded();
+    return;
+  }
+  if (isFirestoreOfflineError(error)) {
+    console.warn(`Firestore offline (${operationType} ${path || ''}): using cached/local data.`);
     return;
   }
   const errInfo: FirestoreErrorInfo = {
