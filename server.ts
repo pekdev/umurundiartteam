@@ -26,6 +26,7 @@ import {
   type VerifiedFirebaseUser,
 } from './server/auth.ts';
 import { FirestoreRestClient, type FsDoc } from './server/firestoreRest.ts';
+import { injectSeoIntoHtml, registerSeoRoutes } from './server/seoRoutes.ts';
 import { registerSqlRoutes } from './server/sqlRoutes.ts';
 import {
   chunkText,
@@ -297,15 +298,31 @@ function getGeminiClient(): GoogleGenAI | null {
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
+  // Dedicated higher payload limit for Cloud SQL / SQLite batch sync (supports base64 media snapshots)
+  app.use('/api/v1/sql', express.json({ limit: '25mb' }));
   app.use(
     express.json({
-      limit: '1mb',
+      limit: '2mb',
       verify: (req: Request, _res, buf) => {
         if (req.originalUrl.startsWith('/api/v1/donations/webhook/')) {
           req.rawBody = buf.toString('utf8');
         }
       },
     })
+  );
+  app.use(
+    (
+      err: { type?: string; status?: number; statusCode?: number },
+      _req: Request,
+      res: express.Response,
+      next: express.NextFunction
+    ) => {
+      if (err && (err.type === 'entity.too.large' || err.status === 413 || err.statusCode === 413)) {
+        res.status(413).json({ error: 'Request payload is too large. Please upload smaller media or sync in smaller batches.' });
+        return;
+      }
+      next(err);
+    }
   );
 
   // Resolve verified Firebase principal on /api/v1 routes
@@ -324,6 +341,9 @@ async function startServer() {
     }
     next();
   });
+
+  // --- Dynamic SEO Routes (robots.txt & sitemap.xml) ---
+  registerSeoRoutes(app);
 
   // --- Cloud SQL (PostgreSQL) REST & Offline SQLite Sync Routes ---
   registerSqlRoutes(app);
@@ -2304,6 +2324,7 @@ async function startServer() {
     if (fs.existsSync(distDir)) {
       app.use(
         express.static(distDir, {
+          index: false,
           setHeaders: (res, filePath) => {
             if (filePath.endsWith('.wasm')) {
               res.setHeader('Content-Type', 'application/wasm');
@@ -2311,8 +2332,16 @@ async function startServer() {
           },
         })
       );
-      app.get('*', (_req, res) => {
-        res.sendFile(path.join(distDir, 'index.html'));
+      const indexHtmlPath = path.join(distDir, 'index.html');
+      const cachedIndexHtml = fs.existsSync(indexHtmlPath)
+        ? fs.readFileSync(indexHtmlPath, 'utf-8')
+        : '';
+      app.get('*', (req, res) => {
+        if (cachedIndexHtml) {
+          res.type('text/html; charset=utf-8').send(injectSeoIntoHtml(cachedIndexHtml, req));
+          return;
+        }
+        res.sendFile(indexHtmlPath);
       });
     }
   }

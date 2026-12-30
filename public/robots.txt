@@ -1,4 +1,5 @@
 User-agent: *
 Allow: /
+Disallow: /api/
 
 Sitemap: https://ais-pre-fuzzagsds3tsf3bodlkbhz-883129116117.europe-west2.run.app/sitemap.xml

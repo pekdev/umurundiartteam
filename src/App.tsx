@@ -2,6 +2,7 @@ import { AuthForm } from './components/AuthForm';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { GlobalLightbox, Modal, ToastContainer } from './components/Modal';
 import { AppShell } from './components/Navigation';
+import { NotificationSoundPlayer } from './components/NotificationSoundPlayer';
 import { PushAlertBanner } from './components/PushAlertBanner';
 import { SeoManager } from './components/SeoManager';
 import { CreatePost } from './components/social/CreatePost';
@@ -129,6 +130,7 @@ export default function App() {
       <AppProvider>
         <MainRouter />
         <PushAlertBanner />
+        <NotificationSoundPlayer />
         <GlobalLightbox />
         <ToastContainer />
       </AppProvider>

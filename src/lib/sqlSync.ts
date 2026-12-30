@@ -2,6 +2,7 @@ import { auth } from './firebase';
 import {
   readSqliteCollection,
   readSqliteSetting,
+  registerSqlDeleteHandler,
   syncDashboardSnapshotToSqlite,
   syncSqliteCollection,
   writeSqliteSetting,
@@ -96,7 +97,7 @@ export async function pullSqlSnapshotToSqlite(
   }
 }
 
-/** Pushes local SQLite records up to Cloud SQL PostgreSQL for cloud persistence. */
+/** Pushes local SQLite records up to Cloud SQL PostgreSQL in size-bounded chunks to avoid 413 errors. */
 export async function pushSqliteToCloudSql(): Promise<{ ok: boolean; written: number }> {
   if (typeof navigator !== 'undefined' && !navigator.onLine) {
     return { ok: false, written: 0 };
@@ -118,23 +119,63 @@ export async function pushSqliteToCloudSql(): Promise<{ ok: boolean; written: nu
       ]);
 
     const headers = await getAuthHeaders();
-    const res = await fetch('/api/v1/sql/sync/batch', {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        members,
-        posts,
-        events,
-        announcements,
-        projects,
-        gallery,
-        about_members,
-        settings: { branding, about },
-      }),
-    });
-    if (!res.ok) return { ok: false, written: 0 };
-    const data = (await res.json()) as { written?: number };
-    return { ok: true, written: data.written || 0 };
+    const MAX_CHUNK_BYTES = 600 * 1024;
+    let written = 0;
+    let anyFailed = false;
+
+    const sendBatch = async (payload: Record<string, unknown>) => {
+      try {
+        const res = await fetch('/api/v1/sql/sync/batch', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(payload),
+        });
+        if (!res.ok) {
+          anyFailed = true;
+          return;
+        }
+        const data = (await res.json()) as { written?: number };
+        written += data.written || 0;
+      } catch {
+        anyFailed = true;
+      }
+    };
+
+    const pushCollectionChunked = async (key: string, items: unknown[]) => {
+      if (!items || items.length === 0) return;
+      let chunk: unknown[] = [];
+      let chunkBytes = 0;
+      for (const item of items) {
+        const itemBytes = JSON.stringify(item).length;
+        if (chunk.length > 0 && chunkBytes + itemBytes > MAX_CHUNK_BYTES) {
+          await sendBatch({ [key]: chunk });
+          chunk = [];
+          chunkBytes = 0;
+        }
+        chunk.push(item);
+        chunkBytes += itemBytes;
+      }
+      if (chunk.length > 0) {
+        await sendBatch({ [key]: chunk });
+      }
+    };
+
+    await pushCollectionChunked('members', members);
+    await pushCollectionChunked('posts', posts);
+    await pushCollectionChunked('events', events);
+    await pushCollectionChunked('announcements', announcements);
+    await pushCollectionChunked('projects', projects);
+    await pushCollectionChunked('gallery', gallery);
+    await pushCollectionChunked('about_members', about_members);
+
+    if (branding) {
+      await sendBatch({ settings: { branding } });
+    }
+    if (about) {
+      await sendBatch({ settings: { about } });
+    }
+
+    return { ok: !anyFailed || written > 0, written };
   } catch {
     return { ok: false, written: 0 };
   }
@@ -163,6 +204,29 @@ export async function upsertSqlRecord(
     return false;
   }
 }
+
+/** Deletes one record from Cloud SQL PostgreSQL (non-fatal offline fallback). */
+export async function deleteSqlRecord(collection: string, id: string): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && !navigator.onLine) return false;
+  if (!auth.currentUser || !id) return false;
+  try {
+    const headers = await getAuthHeaders();
+    const res = await fetch(
+      `/api/v1/sql/collection/${encodeURIComponent(collection)}/${encodeURIComponent(id)}`,
+      {
+        method: 'DELETE',
+        headers,
+      }
+    );
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+registerSqlDeleteHandler((entity, id) => {
+  void deleteSqlRecord(entity, id);
+});
 
 /** Saves an app setting (branding / about) to Cloud SQL PostgreSQL. */
 export async function saveSqlSetting(

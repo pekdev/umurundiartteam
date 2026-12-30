@@ -15,7 +15,9 @@ import {
 } from 'firebase/firestore';
 import {
   CalendarDays,
+  ChevronDown,
   ChevronRight,
+  ChevronUp,
   Flame,
   Hash,
   Heart,
@@ -89,7 +91,10 @@ export function CommunityView() {
     removeOfflineDraft,
   } = useApp();
   const isFr = language === 'fr';
+  const isRn = language === 'rn';
   const [cleaningDups, setCleaningDups] = useState(false);
+  const [showDupSelector, setShowDupSelector] = useState(false);
+  const [selectedDupIds, setSelectedDupIds] = useState<Set<string>>(new Set());
 
   const canCreatePost = isAdmin;
 
@@ -345,12 +350,69 @@ export function CommunityView() {
     return { allPosts: unique, duplicatePostsToClean: dups };
   }, [publicPosts, privatePosts, isAdmin]);
 
-  const handleCleanFeedDuplicates = async () => {
-    if (duplicatePostsToClean.length === 0 || cleaningDups) return;
+  // Drop stale IDs if duplicate list changes
+  useEffect(() => {
+    const valid = new Set(duplicatePostsToClean.map((p) => p.id));
+    setSelectedDupIds((prev) => {
+      if (prev.size === 0) return prev;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (valid.has(id)) next.add(id);
+      }
+      return next.size === prev.size ? prev : next;
+    });
+  }, [duplicatePostsToClean]);
+
+  const toggleDupSelection = (id: string) => {
+    setSelectedDupIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const toggleSelectAllDups = () => {
+    setSelectedDupIds((prev) => {
+      if (prev.size === duplicatePostsToClean.length) {
+        return new Set();
+      }
+      return new Set(duplicatePostsToClean.map((p) => p.id));
+    });
+  };
+
+  const formatPostDate = (post: PostItem): string => {
+    const raw = post.createdAt as unknown;
+    let ms = 0;
+    if (typeof raw === 'number') ms = raw;
+    else if (typeof raw === 'string') ms = Date.parse(raw) || 0;
+    else if (raw && typeof raw === 'object') {
+      const obj = raw as { toMillis?: () => number; seconds?: number; _seconds?: number };
+      if (typeof obj.toMillis === 'function') ms = obj.toMillis();
+      else if (typeof obj.seconds === 'number') ms = obj.seconds * 1000;
+      else if (typeof obj._seconds === 'number') ms = obj._seconds * 1000;
+    }
+    if (!ms) return '';
+    try {
+      return new Date(ms).toLocaleDateString(isFr ? 'fr-FR' : isRn ? 'fr-BI' : 'en-US', {
+        day: '2-digit',
+        month: 'short',
+        year: 'numeric',
+      });
+    } catch {
+      return '';
+    }
+  };
+
+  const handleCleanFeedDuplicates = async (onlySelected = false) => {
+    const targets = onlySelected
+      ? duplicatePostsToClean.filter((p) => selectedDupIds.has(p.id))
+      : duplicatePostsToClean;
+    if (targets.length === 0 || cleaningDups) return;
     setCleaningDups(true);
     let deleted = 0;
     const deletedIds = new Set<string>();
-    for (const p of duplicatePostsToClean) {
+    for (const p of targets) {
       try {
         await deleteDoc(doc(db, 'posts', p.id));
         deleted += 1;
@@ -363,10 +425,17 @@ export function CommunityView() {
       void notifyLocalRecordDeleted('posts', Array.from(deletedIds));
       setPublicPosts((prev) => prev.filter((x) => !deletedIds.has(x.id)));
       setPrivatePosts((prev) => prev.filter((x) => !deletedIds.has(x.id)));
+      setSelectedDupIds((prev) => {
+        const next = new Set(prev);
+        for (const id of deletedIds) next.delete(id);
+        return next;
+      });
       toast(
         isFr
           ? `${deleted} doublon${deleted > 1 ? 's' : ''} supprimé${deleted > 1 ? 's' : ''}`
-          : `${deleted} duplicate post${deleted > 1 ? 's' : ''} removed`,
+          : isRn
+            ? `${deleted} zisubiwemwo zasibwe`
+            : `${deleted} duplicate post${deleted > 1 ? 's' : ''} removed`,
         'success'
       );
     }
@@ -649,29 +718,144 @@ export function CommunityView() {
           </div>
         )}
 
-        {/* Duplicate cleanup banner when repeated spam posts exist */}
+        {/* Duplicate cleanup banner with selectable checklist */}
         {duplicatePostsToClean.length > 0 && (
-          <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/50 text-xs">
-            <span className="text-amber-800 dark:text-amber-300 font-medium">
-              {isFr
-                ? `${duplicatePostsToClean.length} publication${duplicatePostsToClean.length > 1 ? 's' : ''} en double masquée${duplicatePostsToClean.length > 1 ? 's' : ''}.`
-                : `${duplicatePostsToClean.length} duplicate post${duplicatePostsToClean.length > 1 ? 's' : ''} hidden from view.`}
-            </span>
-            <button
-              type="button"
-              disabled={cleaningDups}
-              onClick={() => void handleCleanFeedDuplicates()}
-              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#C92335] hover:bg-[#B51F2C] text-white font-semibold disabled:opacity-50"
-            >
-              <Trash2 className="w-3.5 h-3.5" />
-              {cleaningDups
-                ? isFr
-                  ? 'Suppression...'
-                  : 'Removing...'
-                : isFr
-                  ? 'Supprimer les doublons'
-                  : 'Delete duplicates'}
-            </button>
+          <div className="rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/50 text-xs overflow-hidden">
+            <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
+              <span className="text-amber-800 dark:text-amber-300 font-medium">
+                {isFr
+                  ? `${duplicatePostsToClean.length} publication${duplicatePostsToClean.length > 1 ? 's' : ''} en double masquée${duplicatePostsToClean.length > 1 ? 's' : ''}.`
+                  : isRn
+                    ? `Inyandiko ${duplicatePostsToClean.length} zisubiwemwo zanyegejwe.`
+                    : `${duplicatePostsToClean.length} duplicate post${duplicatePostsToClean.length > 1 ? 's' : ''} hidden from view.`}
+              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowDupSelector((prev) => !prev)}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-white dark:bg-[#121314] border border-amber-300 dark:border-amber-800 text-amber-900 dark:text-amber-200 font-semibold hover:bg-amber-100 dark:hover:bg-amber-900/40 transition-colors"
+                >
+                  {showDupSelector ? (
+                    <ChevronUp className="w-3.5 h-3.5" />
+                  ) : (
+                    <ChevronDown className="w-3.5 h-3.5" />
+                  )}
+                  {showDupSelector
+                    ? isFr
+                      ? 'Masquer la sélection'
+                      : isRn
+                        ? 'Nyegeza urutonde'
+                        : 'Hide list'
+                    : isFr
+                      ? 'Sélectionner'
+                      : isRn
+                        ? 'Hitamwo'
+                        : 'Select'}
+                </button>
+                <button
+                  type="button"
+                  disabled={cleaningDups || (showDupSelector && selectedDupIds.size === 0)}
+                  onClick={() => void handleCleanFeedDuplicates(showDupSelector)}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#C92335] hover:bg-[#B51F2C] text-white font-semibold disabled:opacity-50"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  {cleaningDups
+                    ? isFr
+                      ? 'Suppression...'
+                      : isRn
+                        ? 'Gusiba...'
+                        : 'Removing...'
+                    : showDupSelector
+                      ? isFr
+                        ? `Supprimer (${selectedDupIds.size})`
+                        : isRn
+                          ? `Siba (${selectedDupIds.size})`
+                          : `Delete (${selectedDupIds.size})`
+                      : isFr
+                        ? 'Tout supprimer'
+                        : isRn
+                          ? 'Siba vyose'
+                          : 'Delete all'}
+                </button>
+              </div>
+            </div>
+
+            {showDupSelector && (
+              <div className="border-t border-amber-200 dark:border-amber-900/50 bg-white/80 dark:bg-[#121314]/80 px-4 py-3 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-neutral-200 dark:border-[#222427]">
+                  <label className="inline-flex items-center gap-2 cursor-pointer font-semibold text-neutral-800 dark:text-neutral-200">
+                    <input
+                      type="checkbox"
+                      checked={
+                        duplicatePostsToClean.length > 0 &&
+                        selectedDupIds.size === duplicatePostsToClean.length
+                      }
+                      onChange={toggleSelectAllDups}
+                      className="rounded border-neutral-300 text-[#C92335] focus:ring-[#C92335]"
+                    />
+                    {selectedDupIds.size === duplicatePostsToClean.length
+                      ? isFr
+                        ? 'Tout désélectionner'
+                        : isRn
+                          ? 'Kura vyose'
+                          : 'Deselect all'
+                      : isFr
+                        ? 'Tout sélectionner'
+                        : isRn
+                          ? 'Hitamwo vyose'
+                          : 'Select all'}
+                  </label>
+                  <span className="font-mono text-[11px] text-neutral-500 dark:text-neutral-400">
+                    {selectedDupIds.size}/{duplicatePostsToClean.length}{' '}
+                    {isFr ? 'sélectionnée(s)' : isRn ? 'vyahiswemwo' : 'selected'}
+                  </span>
+                </div>
+
+                <div className="max-h-64 overflow-y-auto divide-y divide-neutral-200/80 dark:divide-[#222427]">
+                  {duplicatePostsToClean.map((dup) => {
+                    const checked = selectedDupIds.has(dup.id);
+                    const dateStr = formatPostDate(dup);
+                    return (
+                      <label
+                        key={dup.id}
+                        className={`flex items-start gap-3 py-2.5 px-2 rounded-lg cursor-pointer transition-colors ${
+                          checked
+                            ? 'bg-red-50/70 dark:bg-red-950/20'
+                            : 'hover:bg-neutral-50 dark:hover:bg-[#181A1D]'
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => toggleDupSelection(dup.id)}
+                          className="mt-1 rounded border-neutral-300 text-[#C92335] focus:ring-[#C92335]"
+                        />
+                        {dup.imageUrl && (
+                          <img
+                            src={dup.imageUrl}
+                            alt=""
+                            className="w-10 h-10 rounded-md object-cover shrink-0 bg-neutral-100 dark:bg-[#1A1C1F]"
+                          />
+                        )}
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-neutral-500 dark:text-neutral-400">
+                            <span className="font-semibold text-neutral-800 dark:text-neutral-200 truncate">
+                              {dup.authorName || 'Member'}
+                            </span>
+                            <span>· {dup.category}</span>
+                            {dateStr && <span>· {dateStr}</span>}
+                          </div>
+                          <p className="text-xs text-neutral-700 dark:text-neutral-300 line-clamp-2 mt-0.5">
+                            {dup.content ||
+                              (isFr ? '(Sans texte)' : isRn ? '(Nta jambo)' : '(No text)')}
+                          </p>
+                        </div>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
         )}
 
@@ -723,7 +907,11 @@ export function CommunityView() {
                   onClick={() => setFeedLimit((n) => n + PAGE_SIZE)}
                   className="px-6 py-2.5 rounded-xl text-xs font-semibold border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-[#121314] hover:border-[#C92335] transition-colors"
                 >
-                  Load More Publications
+                  {isFr
+                    ? 'Charger plus de publications'
+                    : isRn
+                      ? 'Raba izindi nyandiko'
+                      : 'Load More Publications'}
                 </button>
               </div>
             )}

@@ -26,6 +26,7 @@ import {
 } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
 import { MediaImage } from '../components/MediaImage';
+import { NotificationSoundPicker } from '../components/NotificationSoundPicker';
 import { PWAInstallButton } from '../components/PWAInstallButton';
 import { UserProfile } from '../components/social/UserProfile';
 import { useApp } from '../context/AppContext';
@@ -564,8 +565,8 @@ export function ProfileSettingsView() {
                   >
                     {pushEnabled
                       ? isFr
-                        ? 'Autorisées'
-                        : 'Authorized'
+                        ? 'Auto · Actives'
+                        : 'Auto · ON'
                       : isFr
                         ? 'Autoriser'
                         : 'Authorize'}
@@ -622,6 +623,7 @@ export function ProfileSettingsView() {
                   {Math.round(pushVolume * 100)}%
                 </span>
               </div>
+              <NotificationSoundPicker />
             </div>
             <div className="grid grid-cols-2 gap-2 pt-1 border-t border-neutral-100 dark:border-[#1E2125]">
               <button

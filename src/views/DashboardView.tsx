@@ -4,7 +4,6 @@ import {
   getCountFromServer,
   getDocs,
   limit,
-  orderBy,
   query,
   where,
 } from 'firebase/firestore';
@@ -46,6 +45,7 @@ import {
   syncDashboardSnapshotToSqlite,
   type DashboardAnalytics as AnalyticsData,
 } from '../lib/sqliteDb';
+import { pullSqlSnapshotToSqlite, pushSqliteToCloudSql } from '../lib/sqlSync';
 import {
   DEPARTMENTS,
   type AboutSettings,
@@ -64,6 +64,61 @@ interface DashboardCachePayload {
   projects?: ProjectItem[];
   projectsCount: number;
   partnersCount: number;
+}
+
+function toMillis(value: unknown): number {
+  if (!value) return 0;
+  if (typeof value === 'number') return Number.isFinite(value) ? value : 0;
+  if (typeof value === 'string') {
+    const t = Date.parse(value);
+    return Number.isFinite(t) ? t : 0;
+  }
+  if (typeof value === 'object') {
+    const obj = value as {
+      toMillis?: () => number;
+      seconds?: number;
+      _seconds?: number;
+      nanoseconds?: number;
+    };
+    if (typeof obj.toMillis === 'function') {
+      try {
+        return obj.toMillis();
+      } catch {
+        return 0;
+      }
+    }
+    const sec = typeof obj.seconds === 'number' ? obj.seconds : obj._seconds;
+    if (typeof sec === 'number') {
+      return sec * 1000 + Math.round((obj.nanoseconds || 0) / 1e6);
+    }
+  }
+  return 0;
+}
+
+function normalizeDashboardPayload(payload: DashboardCachePayload): DashboardCachePayload {
+  const members = [...(payload.members || [])]
+    .filter((m) => !m.status || m.status === 'active')
+    .sort((a, b) => (a.displayName || '').localeCompare(b.displayName || ''));
+
+  const events = [...(payload.events || [])]
+    .filter((e) => !e.visibility || e.visibility === 'public')
+    .sort((a, b) => (a.date || '9999-99-99').localeCompare(b.date || '9999-99-99'));
+
+  const posts = [...(payload.posts || [])]
+    .filter((p) => !p.visibility || p.visibility === 'public')
+    .sort((a, b) => toMillis(b.createdAt) - toMillis(a.createdAt));
+
+  const announcements = [...(payload.announcements || [])]
+    .filter((a) => !a.audience || a.audience === 'public')
+    .sort((a, b) => toMillis(b.createdAt) - toMillis(a.createdAt));
+
+  return {
+    ...payload,
+    members,
+    events,
+    posts,
+    announcements,
+  };
 }
 
 export function DashboardView() {
@@ -209,33 +264,71 @@ export function DashboardView() {
       const cacheKey = `dashboard_${currentScope}`;
 
       try {
-        const membersQ = isAdmin
-          ? query(collection(db, 'members'), limit(24))
-          : query(collection(db, 'members'), where('status', '==', 'active'), limit(24));
+        // 1. Try Cloud SQL PostgreSQL first (shared source of truth across all visitors & admins, 0 Firestore reads).
+        // When an admin clicks manual Sync, refresh straight from Firestore and propagate updates to Cloud SQL.
+        const skipSqlFirst = Boolean(opts?.manual && user && isAdmin);
+        const sqlSnap = skipSqlFirst ? null : await pullSqlSnapshotToSqlite(currentScope);
+        const sqlHasData = Boolean(
+          sqlSnap &&
+            (sqlSnap.members.length > 0 ||
+              sqlSnap.events.length > 0 ||
+              sqlSnap.posts.length > 0 ||
+              sqlSnap.announcements.length > 0)
+        );
 
-        const eventsQ = user
-          ? query(collection(db, 'events'), orderBy('date', 'asc'), limit(12))
-          : query(
-              collection(db, 'events'),
-              where('visibility', '==', 'public'),
-              limit(12)
-            );
+        if (sqlSnap && sqlHasData && alive()) {
+          const normalized = normalizeDashboardPayload({
+            members: sqlSnap.members || [],
+            events: sqlSnap.events || [],
+            posts: sqlSnap.posts || [],
+            announcements: sqlSnap.announcements || [],
+            projects: user ? sqlSnap.projects || [] : [],
+            projectsCount: user ? (sqlSnap.projects || []).length : 0,
+            partnersCount: 0,
+          });
 
-        const postsQ = user
-          ? query(collection(db, 'posts'), orderBy('createdAt', 'desc'), limit(12))
-          : query(
-              collection(db, 'posts'),
-              where('visibility', '==', 'public'),
-              limit(12)
-            );
+          setMembers(normalized.members);
+          setEvents(normalized.events);
+          setPosts(normalized.posts);
+          setAnnouncements(normalized.announcements);
+          setProjects(normalized.projects || []);
+          setProjectsCount(normalized.projectsCount);
+          setPartnersCount(normalized.partnersCount);
+          writeCache(cacheKey, normalized);
+          writeCache('dashboard_public', {
+            ...normalized,
+            projects: [],
+            projectsCount: 0,
+            partnersCount: 0,
+          });
 
-        const annQ = user
-          ? query(collection(db, 'announcements'), orderBy('createdAt', 'desc'), limit(4))
-          : query(
-              collection(db, 'announcements'),
-              where('audience', '==', 'public'),
-              limit(4)
+          await refreshAnalyticsFromLocal(
+            {
+              members: normalized.members,
+              events: normalized.events,
+              posts: normalized.posts,
+              projects: normalized.projects || [],
+            },
+            sqlSnap.syncedAt
+          );
+          if (opts?.manual) {
+            toast(
+              pick(
+                'Synced shared data from database to local SQLite.',
+                'Données partagées synchronisées dans SQLite local.',
+                'Amakuru yasangiwe yabitswe muri SQLite.'
+              ),
+              'success'
             );
+          }
+          return;
+        }
+
+        // 2. Fallback to Firestore using IDENTICAL public queries & deterministic sorting for ALL users
+        const membersQ = query(collection(db, 'members'), where('status', '==', 'active'), limit(30));
+        const eventsQ = query(collection(db, 'events'), where('visibility', '==', 'public'), limit(24));
+        const postsQ = query(collection(db, 'posts'), where('visibility', '==', 'public'), limit(30));
+        const annQ = query(collection(db, 'announcements'), where('audience', '==', 'public'), limit(10));
 
         const [mSnap, eSnap, pSnap, aSnap] = await Promise.all([
           getDocs(membersQ),
@@ -265,7 +358,7 @@ export function DashboardView() {
 
         if (!alive()) return;
 
-        const payload: DashboardCachePayload = {
+        const payload = normalizeDashboardPayload({
           members: mSnap.docs.map((d) => ({
             id: d.id,
             ...(d.data() as Omit<MemberPublic, 'id'>),
@@ -285,7 +378,7 @@ export function DashboardView() {
           projects: fetchedProjects,
           projectsCount: prCount,
           partnersCount: ptCount,
-        };
+        });
 
         setMembers(payload.members);
         setEvents(payload.events);
@@ -295,6 +388,12 @@ export function DashboardView() {
         setProjectsCount(payload.projectsCount);
         setPartnersCount(payload.partnersCount);
         writeCache(cacheKey, payload);
+        writeCache('dashboard_public', {
+          ...payload,
+          projects: [],
+          projectsCount: 0,
+          partnersCount: 0,
+        });
 
         // Persist relational snapshot to local PWA SQLite (IndexedDB-backed)
         const syncedAt = await syncDashboardSnapshotToSqlite({
@@ -306,6 +405,11 @@ export function DashboardView() {
           partnersCount: ptCount,
           scope: currentScope,
         });
+
+        // Automatically seed Cloud SQL PostgreSQL from admin session so all visitors share the exact same data
+        if (user && isAdmin) {
+          void pushSqliteToCloudSql();
+        }
 
         if (alive()) {
           await refreshAnalyticsFromLocal(
@@ -320,9 +424,9 @@ export function DashboardView() {
           if (opts?.manual) {
             toast(
               pick(
-                'Synced Firebase data to local SQLite.',
-                'Données Firebase synchronisées dans SQLite local.',
-                'Amakuru ya Firebase yabitswe muri SQLite.'
+                'Synced data to local SQLite and cloud database.',
+                'Données synchronisées dans SQLite local et la base cloud.',
+                'Amakuru yabitswe muri SQLite no mu bubiko.'
               ),
               'success'
             );
@@ -372,62 +476,74 @@ export function DashboardView() {
     async function hydrateAndSync() {
       // 1. Read instant offline-first snapshot from local PWA SQLite database
       const sqliteSnap = await readDashboardSnapshotFromSqlite(currentScope);
-      const fresh = readCache<DashboardCachePayload>(cacheKey, 30 * 60 * 1000);
+      const fresh = readCache<DashboardCachePayload>(cacheKey, 5 * 60 * 1000);
       const stale = fresh || readCacheStale<DashboardCachePayload>(cacheKey);
 
       if (!active) return;
 
       if (sqliteSnap) {
-        setMembers(sqliteSnap.members);
-        setEvents(sqliteSnap.events);
-        setPosts(sqliteSnap.posts);
-        setAnnouncements(sqliteSnap.announcements);
-        setProjects(sqliteSnap.projects);
-        setProjectsCount(sqliteSnap.projects.length);
-        setPartnersCount(sqliteSnap.partnersCount);
+        const normalizedSqlite = normalizeDashboardPayload({
+          members: sqliteSnap.members,
+          events: sqliteSnap.events,
+          posts: sqliteSnap.posts,
+          announcements: sqliteSnap.announcements,
+          projects: sqliteSnap.projects,
+          projectsCount: sqliteSnap.projects.length,
+          partnersCount: sqliteSnap.partnersCount,
+        });
+        setMembers(normalizedSqlite.members);
+        setEvents(normalizedSqlite.events);
+        setPosts(normalizedSqlite.posts);
+        setAnnouncements(normalizedSqlite.announcements);
+        setProjects(normalizedSqlite.projects || []);
+        setProjectsCount(normalizedSqlite.projectsCount);
+        setPartnersCount(normalizedSqlite.partnersCount);
         await refreshAnalyticsFromLocal(
           {
-            members: sqliteSnap.members,
-            events: sqliteSnap.events,
-            posts: sqliteSnap.posts,
-            projects: sqliteSnap.projects,
+            members: normalizedSqlite.members,
+            events: normalizedSqlite.events,
+            posts: normalizedSqlite.posts,
+            projects: normalizedSqlite.projects || [],
           },
           sqliteSnap.lastSyncedAt
         );
         setLoading(false);
       } else if (stale) {
-        const staleMembers = stale.members || [];
-        const staleEvents = stale.events || [];
-        const stalePosts = stale.posts || [];
-        const staleAnnouncements = stale.announcements || [];
-        const staleProjects = stale.projects || [];
-        const stalePartners = stale.partnersCount || 0;
+        const normalizedStale = normalizeDashboardPayload({
+          members: stale.members || [],
+          events: stale.events || [],
+          posts: stale.posts || [],
+          announcements: stale.announcements || [],
+          projects: stale.projects || [],
+          projectsCount: stale.projectsCount || (stale.projects || []).length,
+          partnersCount: stale.partnersCount || 0,
+        });
 
-        setMembers(staleMembers);
-        setEvents(staleEvents);
-        setPosts(stalePosts);
-        setAnnouncements(staleAnnouncements);
-        setProjects(staleProjects);
-        setProjectsCount(stale.projectsCount || staleProjects.length);
-        setPartnersCount(stalePartners);
+        setMembers(normalizedStale.members);
+        setEvents(normalizedStale.events);
+        setPosts(normalizedStale.posts);
+        setAnnouncements(normalizedStale.announcements);
+        setProjects(normalizedStale.projects || []);
+        setProjectsCount(normalizedStale.projectsCount);
+        setPartnersCount(normalizedStale.partnersCount);
 
         // Immediately hydrate local SQLite from existing cached snapshot (0 Firestore reads)
         const seededAt = await syncDashboardSnapshotToSqlite({
-          members: staleMembers,
-          events: staleEvents,
-          posts: stalePosts,
-          announcements: staleAnnouncements,
-          projects: staleProjects,
-          partnersCount: stalePartners,
+          members: normalizedStale.members,
+          events: normalizedStale.events,
+          posts: normalizedStale.posts,
+          announcements: normalizedStale.announcements,
+          projects: normalizedStale.projects || [],
+          partnersCount: normalizedStale.partnersCount,
           scope: currentScope,
         });
 
         await refreshAnalyticsFromLocal(
           {
-            members: staleMembers,
-            events: staleEvents,
-            posts: stalePosts,
-            projects: staleProjects,
+            members: normalizedStale.members,
+            events: normalizedStale.events,
+            posts: normalizedStale.posts,
+            projects: normalizedStale.projects || [],
           },
           seededAt
         );
@@ -435,10 +551,10 @@ export function DashboardView() {
       }
 
       const sqliteIsFresh =
-        sqliteSnap?.lastSyncedAt && Date.now() - sqliteSnap.lastSyncedAt < 30 * 60 * 1000;
+        sqliteSnap?.lastSyncedAt && Date.now() - sqliteSnap.lastSyncedAt < 5 * 60 * 1000;
 
-      // Skip remote Firestore read if local SQLite/cache is fresh, offline, or quota-cooled
-      if (sqliteIsFresh || fresh || !isOnline || isQuotaExceededRecently()) {
+      // Always keep offline cache fresh without spamming Firestore when quota is cooled
+      if (sqliteIsFresh || !isOnline || isQuotaExceededRecently()) {
         if (active) setLoading(false);
         return;
       }

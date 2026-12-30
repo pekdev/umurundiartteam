@@ -20,6 +20,7 @@ import {
 import type { AppView, NotificationItem } from '../lib/types';
 import { MediaImage } from './MediaImage';
 import { Modal } from './Modal';
+import { NotificationSoundPicker } from './NotificationSoundPicker';
 
 const SOCIAL_TYPES = new Set(['like', 'comment', 'reply', 'mention', 'follow', 'department']);
 
@@ -121,15 +122,15 @@ export function NotificationDrawer({
             : 'External notifications blocked — click the browser lock icon → Notifications → Allow.'
         : pushEnabled
           ? isFr
-            ? 'Notifications externes (OS / navigateur) autorisées et actives.'
+            ? 'Notifications automatiques actives (navigateur + in-app).'
             : isRn
-              ? 'Amakuru yo hanze ya navigateur aremewe kandi arakora.'
-              : 'External browser/OS notifications authorized & active.'
+              ? 'Amakuru yikora arakora (hanze na imbere).'
+              : 'Automatic notifications active (browser & in-app).'
           : isFr
-            ? 'Autorisation requise pour recevoir les notifications externes hors de l’onglet.'
+            ? 'Activation automatique au prochain clic — ou cliquez sur Autoriser.'
             : isRn
-              ? 'Uruhushya rurakenewe kugira uronke amakuru yo hanze ya porogaramu.'
-              : 'Authorization required to receive external browser/OS notifications outside the app.';
+              ? 'Biza kwikora — canke kanda kuri Emera.'
+              : 'Auto-enables on your next click — or click Authorize now.';
 
   return (
     <Modal open={open} onClose={onClose} title={t('notifications.title')} maxWidthClass="max-w-md">
@@ -216,6 +217,10 @@ export function NotificationDrawer({
             <span className="font-mono text-[11px] text-neutral-500 w-8 text-right tabular-nums">
               {Math.round(pushVolume * 100)}%
             </span>
+          </div>
+
+          <div className="pt-2 border-t border-neutral-200 dark:border-[#24272B]">
+            <NotificationSoundPicker compact />
           </div>
         </div>
 

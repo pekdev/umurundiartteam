@@ -1138,6 +1138,13 @@ export const LOCAL_RECORD_DELETED_EVENT = 'umurundi:record-deleted';
  * Purges deleted record ID(s) from localStorage caches, local SQLite (IndexedDB),
  * and notifies active views so deleted items never reappear on the homepage.
  */
+type SqlDeleteHandler = (entity: CachedEntityType, id: string) => void;
+let sqlDeleteHandler: SqlDeleteHandler | null = null;
+
+export function registerSqlDeleteHandler(handler: SqlDeleteHandler): void {
+  sqlDeleteHandler = handler;
+}
+
 export async function notifyLocalRecordDeleted(
   entity: CachedEntityType,
   idOrIds: string | string[]
@@ -1151,6 +1158,11 @@ export async function notifyLocalRecordDeleted(
     window.dispatchEvent(
       new CustomEvent(LOCAL_RECORD_DELETED_EVENT, { detail: { entity, ids } })
     );
+    if (sqlDeleteHandler) {
+      for (const id of ids) {
+        sqlDeleteHandler(entity, id);
+      }
+    }
   }
 
   const db = await initSqliteDb();

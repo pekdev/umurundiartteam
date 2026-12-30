@@ -1,5 +1,5 @@
 export const BRAND_ASSETS = {
-  logo: '/src/assets/images/umurundi_logo_1798126829742.jpg',
+  logo: '/assets/aistudio/logo_633961bd.jpg',
   heroStage: '/src/assets/images/hero_stage_performance_1798126830511.jpg',
   slamPoetry: '/src/assets/images/slam_poetry_event_1798126829925.jpg',
   danceTroupe: '/src/assets/images/burundian_dance_troupe_1798126830520.jpg',

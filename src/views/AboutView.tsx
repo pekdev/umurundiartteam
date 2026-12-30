@@ -118,7 +118,10 @@ export function AboutView() {
           locationLabel: raw.locationLabel ?? DEFAULT_ABOUT_SETTINGS.locationLabel,
           tagline: raw.tagline ?? DEFAULT_ABOUT_SETTINGS.tagline,
           heroImageUrl: raw.heroImageUrl || DEFAULT_ABOUT_SETTINGS.heroImageUrl,
-          logoUrl: raw.logoUrl || DEFAULT_ABOUT_SETTINGS.logoUrl,
+          logoUrl:
+            !raw.logoUrl || raw.logoUrl.includes('umurundi_logo_1798126829742.jpg')
+              ? BRAND_ASSETS.logo
+              : raw.logoUrl,
           missionTitle: raw.missionTitle || DEFAULT_ABOUT_SETTINGS.missionTitle,
           missionBody: raw.missionBody ?? DEFAULT_ABOUT_SETTINGS.missionBody,
           philosophyTitle: raw.philosophyTitle || DEFAULT_ABOUT_SETTINGS.philosophyTitle,

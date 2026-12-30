@@ -4,9 +4,80 @@ import type { AppView, EventItem, MemberPublic, NotificationItem, PostItem } fro
 
 export type PushPermissionState = 'granted' | 'denied' | 'default' | 'unsupported';
 
+export type NotificationSoundId = 'chime' | 'marimba' | 'pulse' | 'soft_bell' | 'youtube';
+
+export interface NotificationSoundPreset {
+  id: NotificationSoundId;
+  label: { en: string; fr: string; rn: string };
+  description: { en: string; fr: string; rn: string };
+}
+
+export const NOTIFICATION_SOUND_PRESETS: NotificationSoundPreset[] = [
+  {
+    id: 'chime',
+    label: { en: 'Classic Chime', fr: 'Carillon classique', rn: 'Inzogera isanzwe' },
+    description: {
+      en: 'Warm two-tone message chime (offline)',
+      fr: 'Double carillon clair façon messagerie (hors ligne)',
+      rn: 'Inzogera ibiri yoroshe (nta internet)',
+    },
+  },
+  {
+    id: 'marimba',
+    label: { en: 'African Marimba', fr: 'Marimba africain', rn: 'Marimba y’Afurika' },
+    description: {
+      en: 'Bright wooden percussion motif (offline)',
+      fr: 'Mélodie chaleureuse en bois (hors ligne)',
+      rn: 'Umudiho w’ibiti urtyoshe (nta internet)',
+    },
+  },
+  {
+    id: 'pulse',
+    label: { en: 'Modern Ping', fr: 'Ping moderne', rn: 'Ijwi rishasha' },
+    description: {
+      en: 'Crisp subtle alert tone (offline)',
+      fr: 'Alerte courte et nette (hors ligne)',
+      rn: 'Ijwi rigufi kandi ryiza (nta internet)',
+    },
+  },
+  {
+    id: 'soft_bell',
+    label: { en: 'Soft Bell', fr: 'Cloche douce', rn: 'Inzogera ituje' },
+    description: {
+      en: 'Gentle ascending bell chord (offline)',
+      fr: 'Accord doux ascendant (hors ligne)',
+      rn: 'Ijwi ritujuje ry’inzogera (nta internet)',
+    },
+  },
+  {
+    id: 'youtube',
+    label: { en: 'YouTube Song / Audio', fr: 'Chanson / Audio YouTube', rn: 'Indirimbo ya YouTube' },
+    description: {
+      en: 'Play a snippet from any YouTube link',
+      fr: 'Jouer un extrait depuis un lien YouTube',
+      rn: 'Vuza agace k’indirimbo yo kuri YouTube',
+    },
+  },
+];
+
+export const YOUTUBE_PLAY_EVENT = 'umurundi:play-youtube-sound';
+export const YOUTUBE_STOP_EVENT = 'umurundi:stop-youtube-sound';
+
+export interface YouTubeSoundEventDetail {
+  videoId: string;
+  volume: number;
+  durationSec: number;
+  url: string;
+  isPreview?: boolean;
+}
+
 const PUSH_PREF_KEY = 'umurundi_push_enabled_v1';
 const PUSH_SOUND_KEY = 'umurundi_push_sound_v1';
 const PUSH_VOLUME_KEY = 'umurundi_push_volume_v1';
+const PUSH_SOUND_ID_KEY = 'umurundi_push_sound_id_v1';
+const PUSH_YT_URL_KEY = 'umurundi_push_yt_url_v1';
+const PUSH_YT_DURATION_KEY = 'umurundi_push_yt_dur_v1';
+const PUSH_AUTO_PROMPT_KEY = 'umurundi_push_auto_prompted_v1';
 
 let sharedAudioCtx: AudioContext | null = null;
 
@@ -31,14 +102,35 @@ export function getPushPermissionState(): PushPermissionState {
   return Notification.permission;
 }
 
+/**
+ * Automatic by default: returns true unless the user explicitly paused notifications.
+ */
 export function isPushEnabledPreference(): boolean {
-  if (typeof window === 'undefined') return false;
-  return window.localStorage.getItem(PUSH_PREF_KEY) === 'true';
+  if (typeof window === 'undefined') return true;
+  return window.localStorage.getItem(PUSH_PREF_KEY) !== 'false';
 }
 
 export function setPushEnabledPreference(enabled: boolean): void {
   if (typeof window === 'undefined') return;
   window.localStorage.setItem(PUSH_PREF_KEY, enabled ? 'true' : 'false');
+}
+
+export function hasAutoRequestedPushThisSession(): boolean {
+  if (typeof window === 'undefined') return true;
+  try {
+    return window.sessionStorage.getItem(PUSH_AUTO_PROMPT_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+export function markAutoRequestedPushThisSession(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.sessionStorage.setItem(PUSH_AUTO_PROMPT_KEY, 'true');
+  } catch {
+    // ignore storage quota/privacy errors
+  }
 }
 
 export function isPushSoundEnabled(): boolean {
@@ -69,9 +161,171 @@ export function setPushVolume(volume: number): number {
   return clamped;
 }
 
+export function getNotificationSoundId(): NotificationSoundId {
+  if (typeof window === 'undefined') return 'chime';
+  const raw = window.localStorage.getItem(PUSH_SOUND_ID_KEY);
+  if (
+    raw === 'chime' ||
+    raw === 'marimba' ||
+    raw === 'pulse' ||
+    raw === 'soft_bell' ||
+    raw === 'youtube'
+  ) {
+    return raw;
+  }
+  return 'chime';
+}
+
+export function setNotificationSoundId(soundId: NotificationSoundId): NotificationSoundId {
+  if (typeof window !== 'undefined') {
+    window.localStorage.setItem(PUSH_SOUND_ID_KEY, soundId);
+  }
+  return soundId;
+}
+
+export function getNotificationYoutubeUrl(): string {
+  if (typeof window === 'undefined') return '';
+  return window.localStorage.getItem(PUSH_YT_URL_KEY) || '';
+}
+
+export function setNotificationYoutubeUrl(url: string): string {
+  const trimmed = (url || '').trim();
+  if (typeof window !== 'undefined') {
+    if (trimmed) {
+      window.localStorage.setItem(PUSH_YT_URL_KEY, trimmed);
+    } else {
+      window.localStorage.removeItem(PUSH_YT_URL_KEY);
+    }
+  }
+  return trimmed;
+}
+
+export function getNotificationYoutubeDurationSec(): number {
+  if (typeof window === 'undefined') return 8;
+  const raw = Number(window.localStorage.getItem(PUSH_YT_DURATION_KEY) || 8);
+  if (!Number.isFinite(raw)) return 8;
+  return Math.max(3, Math.min(20, Math.round(raw)));
+}
+
+export function setNotificationYoutubeDurationSec(sec: number): number {
+  const clamped = Math.max(3, Math.min(20, Math.round(Number.isFinite(sec) ? sec : 8)));
+  if (typeof window !== 'undefined') {
+    window.localStorage.setItem(PUSH_YT_DURATION_KEY, String(clamped));
+  }
+  return clamped;
+}
+
 /**
- * Plays a warm, crisp two-tone chime inspired by messaging apps (original synthesis),
- * generated locally with Web Audio API so it works offline with zero audio assets.
+ * Extracts an 11-character YouTube video ID from standard, short, music, embed, or raw ID strings.
+ */
+export function extractYouTubeVideoId(input: string): string | null {
+  const trimmed = (input || '').trim();
+  if (!trimmed) return null;
+
+  if (/^[a-zA-Z0-9_-]{11}$/.test(trimmed)) {
+    return trimmed;
+  }
+
+  try {
+    const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+    const url = new URL(withProto);
+    const host = url.hostname.toLowerCase().replace(/^www\./, '');
+
+    if (host === 'youtu.be') {
+      const seg = url.pathname.split('/').filter(Boolean)[0] || '';
+      return /^[a-zA-Z0-9_-]{11}$/.test(seg) ? seg : null;
+    }
+
+    if (
+      host === 'youtube.com' ||
+      host === 'm.youtube.com' ||
+      host === 'music.youtube.com' ||
+      host === 'youtube-nocookie.com'
+    ) {
+      const v = url.searchParams.get('v');
+      if (v && /^[a-zA-Z0-9_-]{11}$/.test(v)) return v;
+
+      const parts = url.pathname.split('/').filter(Boolean);
+      const markerIdx = parts.findIndex((p) => p === 'shorts' || p === 'embed' || p === 'live' || p === 'v');
+      if (markerIdx >= 0 && parts[markerIdx + 1] && /^[a-zA-Z0-9_-]{11}$/.test(parts[markerIdx + 1])) {
+        return parts[markerIdx + 1];
+      }
+    }
+  } catch {
+    // Fallback regex extraction below
+  }
+
+  const fallback = trimmed.match(/(?:v=|youtu\.be\/|embed\/|shorts\/)([a-zA-Z0-9_-]{11})/);
+  return fallback ? fallback[1] : null;
+}
+
+export function getYouTubeThumbnailUrl(videoId: string): string {
+  return `https://img.youtube.com/vi/${videoId}/mqdefault.jpg`;
+}
+
+function playTone(
+  ctx: AudioContext,
+  freq: number,
+  startOffset: number,
+  duration: number,
+  volume: number,
+  peak: number,
+  type: OscillatorType = 'sine'
+): void {
+  const now = ctx.currentTime + startOffset;
+  const osc = ctx.createOscillator();
+  const gain = ctx.createGain();
+  osc.type = type;
+  osc.frequency.setValueAtTime(freq, now);
+  gain.gain.setValueAtTime(0.0001, now);
+  gain.gain.exponentialRampToValueAtTime(Math.max(0.001, peak * volume), now + 0.014);
+  gain.gain.exponentialRampToValueAtTime(0.0001, now + duration);
+  osc.connect(gain);
+  gain.connect(ctx.destination);
+  osc.start(now);
+  osc.stop(now + duration + 0.03);
+}
+
+function playBuiltinPreset(soundId: Exclude<NotificationSoundId, 'youtube'>, vol: number): void {
+  const ctx = getAudioContext();
+  if (!ctx) return;
+  if (ctx.state === 'suspended') {
+    void ctx.resume();
+  }
+
+  switch (soundId) {
+    case 'marimba': {
+      // Warm upbeat pentatonic marimba motif (C5 - E5 - G5 - C6)
+      playTone(ctx, 523.25, 0, 0.22, vol, 0.24, 'triangle');
+      playTone(ctx, 659.25, 0.09, 0.24, vol, 0.22, 'triangle');
+      playTone(ctx, 783.99, 0.18, 0.28, vol, 0.2, 'triangle');
+      playTone(ctx, 1046.5, 0.27, 0.42, vol, 0.18, 'sine');
+      return;
+    }
+    case 'pulse': {
+      // Crisp short modern ping (A5 -> E6)
+      playTone(ctx, 880, 0, 0.13, vol, 0.22, 'sine');
+      playTone(ctx, 1318.51, 0.075, 0.24, vol, 0.14, 'sine');
+      return;
+    }
+    case 'soft_bell': {
+      // Gentle ascending harmonic bell chord (F5 - A5 - C6)
+      playTone(ctx, 698.46, 0, 0.55, vol, 0.16, 'sine');
+      playTone(ctx, 880.0, 0.08, 0.62, vol, 0.14, 'triangle');
+      playTone(ctx, 1046.5, 0.16, 0.72, vol, 0.13, 'sine');
+      return;
+    }
+    case 'chime':
+    default: {
+      // Warm classic two-tone message chime (B5 -> E6)
+      playTone(ctx, 987.77, 0, 0.19, vol, 0.24, 'sine');
+      playTone(ctx, 1318.51, 0.095, 0.34, vol, 0.19, 'triangle');
+    }
+  }
+}
+
+/**
+ * Plays a warm, crisp two-tone chime (kept exported for compatibility).
  */
 export function playWhatsAppStyleChime(volumeOverride?: number): void {
   try {
@@ -80,40 +334,64 @@ export function playWhatsAppStyleChime(volumeOverride?: number): void {
         ? Math.max(0, Math.min(1, volumeOverride))
         : getPushVolume();
     if (vol <= 0.001) return;
+    playBuiltinPreset('chime', vol);
+  } catch {
+    // Browser autoplay policy may block audio before user gesture
+  }
+}
 
-    const ctx = getAudioContext();
-    if (!ctx) return;
-    if (ctx.state === 'suspended') {
-      void ctx.resume();
+export function stopNotificationSound(): void {
+  if (typeof window === 'undefined') return;
+  window.dispatchEvent(new CustomEvent(YOUTUBE_STOP_EVENT));
+}
+
+/**
+ * Plays the user's chosen notification sound (built-in Web Audio preset or YouTube audio link).
+ * Falls back cleanly to the classic chime if offline or if no valid YouTube link is configured.
+ */
+export function playNotificationSound(options?: {
+  soundId?: NotificationSoundId;
+  youtubeUrl?: string;
+  durationSec?: number;
+  volume?: number;
+  isPreview?: boolean;
+}): void {
+  try {
+    const vol =
+      typeof options?.volume === 'number'
+        ? Math.max(0, Math.min(1, options.volume))
+        : getPushVolume();
+    if (vol <= 0.001) return;
+
+    const soundId = options?.soundId || getNotificationSoundId();
+    if (soundId === 'youtube') {
+      const url = (options?.youtubeUrl ?? getNotificationYoutubeUrl()).trim();
+      const videoId = extractYouTubeVideoId(url);
+      const isOnline = typeof navigator === 'undefined' ? true : navigator.onLine;
+      if (videoId && isOnline && typeof window !== 'undefined') {
+        const durationSec = Math.max(
+          3,
+          Math.min(20, Math.round(options?.durationSec ?? getNotificationYoutubeDurationSec()))
+        );
+        window.dispatchEvent(
+          new CustomEvent<YouTubeSoundEventDetail>(YOUTUBE_PLAY_EVENT, {
+            detail: {
+              videoId,
+              volume: vol,
+              durationSec,
+              url,
+              isPreview: Boolean(options?.isPreview),
+            },
+          })
+        );
+        return;
+      }
+      // Graceful offline / invalid URL fallback so alerts are still audible
+      playBuiltinPreset('chime', vol);
+      return;
     }
 
-    const now = ctx.currentTime;
-
-    // First soft pop-tone (B5)
-    const osc1 = ctx.createOscillator();
-    const gain1 = ctx.createGain();
-    osc1.type = 'sine';
-    osc1.frequency.setValueAtTime(987.77, now);
-    gain1.gain.setValueAtTime(0.0001, now);
-    gain1.gain.exponentialRampToValueAtTime(Math.max(0.001, 0.24 * vol), now + 0.015);
-    gain1.gain.exponentialRampToValueAtTime(0.0001, now + 0.19);
-    osc1.connect(gain1);
-    gain1.connect(ctx.destination);
-    osc1.start(now);
-    osc1.stop(now + 0.21);
-
-    // Second warm harmonic lift (E6)
-    const osc2 = ctx.createOscillator();
-    const gain2 = ctx.createGain();
-    osc2.type = 'triangle';
-    osc2.frequency.setValueAtTime(1318.51, now + 0.095);
-    gain2.gain.setValueAtTime(0.0001, now + 0.095);
-    gain2.gain.exponentialRampToValueAtTime(Math.max(0.001, 0.19 * vol), now + 0.115);
-    gain2.gain.exponentialRampToValueAtTime(0.0001, now + 0.42);
-    osc2.connect(gain2);
-    gain2.connect(ctx.destination);
-    osc2.start(now + 0.095);
-    osc2.stop(now + 0.44);
+    playBuiltinPreset(soundId, vol);
   } catch {
     // Browser autoplay policy may block audio before user gesture
   }
@@ -125,7 +403,7 @@ export async function requestPushPermission(): Promise<PushPermissionState> {
     const result = await Notification.requestPermission();
     if (result === 'granted') {
       setPushEnabledPreference(true);
-    } else {
+    } else if (result === 'denied') {
       setPushEnabledPreference(false);
     }
     return result;

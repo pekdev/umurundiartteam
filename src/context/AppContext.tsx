@@ -51,18 +51,29 @@ import {
 } from '../lib/rbac';
 import {
   buildTestAlertPayload,
+  getNotificationSoundId,
+  getNotificationYoutubeDurationSec,
+  getNotificationYoutubeUrl,
   getPushPermissionState,
   getPushVolume,
+  hasAutoRequestedPushThisSession,
   isPushEnabledPreference,
   isPushSoundEnabled,
-  playWhatsAppStyleChime,
+  isPushSupported,
+  markAutoRequestedPushThisSession,
+  playNotificationSound,
   requestPushPermission,
   resolveNotificationMedia,
+  setNotificationSoundId as saveNotificationSoundId,
+  setNotificationYoutubeDurationSec as saveNotificationYoutubeDuration,
+  setNotificationYoutubeUrl as saveNotificationYoutubeUrl,
   setPushEnabledPreference,
   setPushSoundEnabled as savePushSoundPreference,
   setPushVolume as savePushVolumePreference,
   showExternalNotificationDetailed,
+  stopNotificationSound as stopPushNotificationSound,
   TEST_NOTIFICATION_SCENARIOS,
+  type NotificationSoundId,
   type PushPermissionState,
   type RichPushAlert,
 } from '../lib/pushNotifications';
@@ -127,7 +138,15 @@ interface AppContextValue {
   pushEnabled: boolean;
   pushSoundEnabled: boolean;
   pushVolume: number;
+  pushSoundId: NotificationSoundId;
+  pushYoutubeUrl: string;
+  pushYoutubeDuration: number;
   setPushVolumeValue: (volume: number) => void;
+  setPushSoundIdValue: (soundId: NotificationSoundId) => void;
+  setPushYoutubeUrlValue: (url: string) => void;
+  setPushYoutubeDurationValue: (sec: number) => void;
+  previewNotificationSound: (soundId?: NotificationSoundId, youtubeUrlOverride?: string) => void;
+  stopNotificationSound: () => void;
   togglePushSound: () => void;
   activePushAlert: RichPushAlert | null;
   activePushAlerts: RichPushAlert[];
@@ -241,6 +260,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   );
   const [pushSoundEnabled, setPushSoundEnabled] = useState<boolean>(() => isPushSoundEnabled());
   const [pushVolume, setPushVolumeState] = useState<number>(() => getPushVolume());
+  const [pushSoundId, setPushSoundIdState] = useState<NotificationSoundId>(() =>
+    getNotificationSoundId()
+  );
+  const [pushYoutubeUrl, setPushYoutubeUrlState] = useState<string>(() =>
+    getNotificationYoutubeUrl()
+  );
+  const [pushYoutubeDuration, setPushYoutubeDurationState] = useState<number>(() =>
+    getNotificationYoutubeDurationSec()
+  );
   const [activePushAlerts, setActivePushAlerts] = useState<RichPushAlert[]>([]);
   const [simulatedNotifications, setSimulatedNotifications] = useState<
     Array<RichPushAlert & { isRead: boolean }>
@@ -347,15 +375,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   );
 
   const refreshBranding = useCallback(async (force = false) => {
+    const normalizeLogo = (url?: string) => {
+      if (!url || url.includes('umurundi_logo_1798126829742.jpg')) {
+        return BRAND_ASSETS.logo;
+      }
+      return url;
+    };
     if (!force) {
       const cached = readCache<typeof DEFAULT_BRANDING>('branding_v1', 6 * 60 * 60 * 1000);
       if (cached) {
-        setBranding(cached);
+        setBranding({ ...cached, logoUrl: normalizeLogo(cached.logoUrl) });
         return;
       }
       const fromSqlite = await readSqliteSetting<typeof DEFAULT_BRANDING>('branding');
       if (fromSqlite) {
-        setBranding(fromSqlite);
+        setBranding({ ...fromSqlite, logoUrl: normalizeLogo(fromSqlite.logoUrl) });
       }
     }
     if (isQuotaExceededRecently()) return;
@@ -367,7 +401,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         const next = {
           orgName: data.orgName || DEFAULT_BRANDING.orgName,
           tagline: data.tagline || DEFAULT_BRANDING.tagline,
-          logoUrl: data.logoUrl || DEFAULT_BRANDING.logoUrl,
+          logoUrl: normalizeLogo(data.logoUrl),
         };
         setBranding(next);
         writeCache('branding_v1', next);
@@ -543,12 +577,50 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setPushVolumeState(saved);
   }, []);
 
+  const setPushSoundIdValue = useCallback((soundId: NotificationSoundId) => {
+    const saved = saveNotificationSoundId(soundId);
+    setPushSoundIdState(saved);
+    if (saved !== 'youtube') {
+      stopPushNotificationSound();
+    }
+  }, []);
+
+  const setPushYoutubeUrlValue = useCallback((url: string) => {
+    const saved = saveNotificationYoutubeUrl(url);
+    setPushYoutubeUrlState(saved);
+  }, []);
+
+  const setPushYoutubeDurationValue = useCallback((sec: number) => {
+    const saved = saveNotificationYoutubeDuration(sec);
+    setPushYoutubeDurationState(saved);
+  }, []);
+
+  const previewNotificationSound = useCallback(
+    (soundIdOverride?: NotificationSoundId, youtubeUrlOverride?: string) => {
+      const vol = getPushVolume();
+      playNotificationSound({
+        soundId: soundIdOverride || getNotificationSoundId(),
+        youtubeUrl: youtubeUrlOverride ?? getNotificationYoutubeUrl(),
+        durationSec: getNotificationYoutubeDurationSec(),
+        volume: vol > 0 ? vol : 0.7,
+        isPreview: true,
+      });
+    },
+    []
+  );
+
+  const stopNotificationSound = useCallback(() => {
+    stopPushNotificationSound();
+  }, []);
+
   const togglePushSound = useCallback(() => {
     setPushSoundEnabled((prev) => {
       const next = !prev;
       savePushSoundPreference(next);
       if (next) {
-        playWhatsAppStyleChime(getPushVolume());
+        playNotificationSound({ volume: getPushVolume(), isPreview: true });
+      } else {
+        stopPushNotificationSound();
       }
       toast(
         next ? 'Notification sound enabled' : 'Notification sound muted',
@@ -562,8 +634,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     (alert: Omit<RichPushAlert, 'id' | 'createdAtMs'>, recordSimulated = false) => {
       const soundOn = isPushSoundEnabled();
       const volume = getPushVolume();
+      const activeSoundId = getNotificationSoundId();
       if (soundOn && volume > 0) {
-        playWhatsAppStyleChime(volume);
+        playNotificationSound({
+          soundId: activeSoundId,
+          youtubeUrl: getNotificationYoutubeUrl(),
+          durationSec: getNotificationYoutubeDurationSec(),
+          volume,
+          isPreview: recordSimulated,
+        });
       }
       const nextAlert: RichPushAlert = {
         ...alert,
@@ -585,7 +664,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           targetView: alert.targetView || 'community',
           image: alert.imageUrl,
           icon: alert.imageUrl || '/pwa-192x192.png',
-          silent: !soundOn || volume <= 0,
+          silent: !soundOn || volume <= 0 || activeSoundId === 'youtube',
         });
       }
     },
@@ -941,6 +1020,36 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     );
     return unsub;
   }, [authReady, user, triggerRichPushAlert]);
+
+  // Automatic browser notification activation: keep state synced and request permission once per session on first user gesture
+  useEffect(() => {
+    if (!authReady || !user || !isPushSupported()) return;
+    const current = getPushPermissionState();
+    setPushPermission(current);
+    if (current === 'granted') {
+      if (isPushEnabledPreference()) {
+        setPushEnabled(true);
+      }
+      return;
+    }
+    if (current !== 'default' || !isPushEnabledPreference() || hasAutoRequestedPushThisSession()) {
+      return;
+    }
+    let handled = false;
+    const autoAsk = () => {
+      if (handled || hasAutoRequestedPushThisSession()) return;
+      handled = true;
+      markAutoRequestedPushThisSession();
+      void requestPushPermission().then((res) => {
+        setPushPermission(res);
+        setPushEnabled(res === 'granted' && isPushEnabledPreference());
+      });
+    };
+    window.addEventListener('pointerdown', autoAsk, { once: true, passive: true });
+    return () => {
+      window.removeEventListener('pointerdown', autoAsk);
+    };
+  }, [authReady, user]);
 
   // Real-time listener on user_roles/{uid} & members/{uid} so role/profile/cover updates reflect instantly
   useEffect(() => {
@@ -1480,7 +1589,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         pushEnabled,
         pushSoundEnabled,
         pushVolume,
+        pushSoundId,
+        pushYoutubeUrl,
+        pushYoutubeDuration,
         setPushVolumeValue,
+        setPushSoundIdValue,
+        setPushYoutubeUrlValue,
+        setPushYoutubeDurationValue,
+        previewNotificationSound,
+        stopNotificationSound,
         togglePushSound,
         activePushAlert,
         activePushAlerts,

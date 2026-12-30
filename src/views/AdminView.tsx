@@ -6,6 +6,7 @@ import {
   getCountFromServer,
   getDocs,
   limit,
+  orderBy,
   query,
   serverTimestamp,
   setDoc,
@@ -52,7 +53,7 @@ import {
   writeCache,
 } from '../lib/readCache';
 import { seedClubSampleData } from '../lib/seedData';
-import { notifyLocalRecordDeleted } from '../lib/sqliteDb';
+import { notifyLocalRecordDeleted, readSqliteCollection } from '../lib/sqliteDb';
 import type {
   AccountStatusHistoryItem,
   AuditLogItem,
@@ -60,6 +61,7 @@ import type {
   MembershipRequest,
   PostItem,
 } from '../lib/types';
+import { NotificationSoundPicker } from '../components/NotificationSoundPicker';
 import { AdminAiPanel } from './AdminAiPanel';
 import { AdminDonationsPanel } from './AdminDonationsPanel';
 import { AdminRolesPanel } from './AdminRolesPanel';
@@ -131,6 +133,11 @@ export function AdminView() {
   const [auditLogs, setAuditLogs] = useState<AuditLogItem[]>([]);
   const [statusHistory, setStatusHistory] = useState<AccountStatusHistoryItem[]>([]);
   const [auditSearch, setAuditSearch] = useState('');
+  const [postSearch, setPostSearch] = useState('');
+  const [selectedPostIds, setSelectedPostIds] = useState<Set<string>>(new Set());
+  const [deletingSelectedPosts, setDeletingSelectedPosts] = useState(false);
+  const [loadingPosts, setLoadingPosts] = useState(false);
+  const [postsFetchLimit, setPostsFetchLimit] = useState(100);
   const [seeding, setSeeding] = useState(false);
   const [resettingCache, setResettingCache] = useState(false);
 
@@ -183,6 +190,90 @@ export function AdminView() {
     }
   };
 
+  const toPostMillis = (post: PostItem): number => {
+    const raw = post.createdAt as unknown;
+    if (typeof raw === 'number') return Number.isFinite(raw) ? raw : 0;
+    if (typeof raw === 'string') return Date.parse(raw) || 0;
+    if (raw && typeof raw === 'object') {
+      const obj = raw as { toMillis?: () => number; seconds?: number; _seconds?: number };
+      if (typeof obj.toMillis === 'function') {
+        try {
+          return obj.toMillis();
+        } catch {
+          return 0;
+        }
+      }
+      if (typeof obj.seconds === 'number') return obj.seconds * 1000;
+      if (typeof obj._seconds === 'number') return obj._seconds * 1000;
+    }
+    return 0;
+  };
+
+  const formatAdminPostDate = (post: PostItem): string => {
+    const ms = toPostMillis(post);
+    if (!ms) return '';
+    try {
+      return new Date(ms).toLocaleDateString(langKey === 'fr' ? 'fr-FR' : langKey === 'rn' ? 'fr-BI' : 'en-US', {
+        day: '2-digit',
+        month: 'short',
+        year: 'numeric',
+      });
+    } catch {
+      return '';
+    }
+  };
+
+  const loadRecentPosts = async (force = false, targetLimit = postsFetchLimit) => {
+    if (!hasAdminAccess) return;
+    if (!force) {
+      try {
+        const local = await readSqliteCollection<PostItem>('posts');
+        if (local.length > 0) {
+          setRecentPosts([...local].sort((a, b) => toPostMillis(b) - toPostMillis(a)));
+        }
+      } catch {
+        // ignore local SQLite read error
+      }
+      if (loadedTabsRef.current.has('recent_posts')) return;
+    }
+    setLoadingPosts(true);
+    try {
+      if (!isQuotaExceededRecently()) {
+        let pSnap;
+        try {
+          pSnap = await getDocs(
+            query(collection(db, 'posts'), orderBy('createdAt', 'desc'), limit(targetLimit))
+          );
+        } catch {
+          pSnap = await getDocs(query(collection(db, 'posts'), limit(targetLimit)));
+        }
+        markFirestoreHealthy();
+        const list = pSnap.docs
+          .map((d) => ({ id: d.id, ...(d.data() as Omit<PostItem, 'id'>) }))
+          .sort((a, b) => toPostMillis(b) - toPostMillis(a));
+        setRecentPosts(list);
+        setPostsFetchLimit(targetLimit);
+        loadedTabsRef.current.add('recent_posts');
+        return;
+      }
+      // Quota cooldown fallback: load from Cloud SQL PostgreSQL (0 Firestore reads)
+      const token = user ? await user.getIdToken().catch(() => '') : '';
+      const res = await fetch('/api/v1/sql/collection/posts', {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { items?: PostItem[] };
+        const items = (data.items || []).sort((a, b) => toPostMillis(b) - toPostMillis(a));
+        if (items.length > 0) setRecentPosts(items);
+      }
+    } catch (error) {
+      if (isQuotaExceededError(error)) markQuotaExceeded();
+      else console.warn('Admin posts load warning:', error);
+    } finally {
+      setLoadingPosts(false);
+    }
+  };
+
   const loadTabData = async (targetTab: AdminTab, force = false) => {
     if (!hasAdminAccess || isQuotaExceededRecently()) return;
     if (!force && loadedTabsRef.current.has(targetTab)) return;
@@ -196,11 +287,10 @@ export function AdminView() {
         );
         loadedTabsRef.current.add('approvals');
       } else if (targetTab === 'moderation' && canModerate) {
-        const [pSnap, repSnap] = await Promise.all([
-          getDocs(query(collection(db, 'posts'), limit(20))),
+        const [, repSnap] = await Promise.all([
+          loadRecentPosts(force),
           getDocs(query(collection(db, 'content_reports'), limit(20))).catch(() => null),
         ]);
-        setRecentPosts(pSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<PostItem, 'id'>) })));
         if (repSnap) {
           const reps = repSnap.docs.map((d) => ({
             id: d.id,
@@ -237,11 +327,16 @@ export function AdminView() {
   };
 
   const load = async (force = true) => {
-    await Promise.all([loadCounts(force), loadTabData(tab, force)]);
+    await Promise.all([
+      loadCounts(force),
+      loadTabData(tab, force),
+      tab === 'overview' ? loadRecentPosts(force) : Promise.resolve(),
+    ]);
   };
 
   useEffect(() => {
     void loadCounts(false);
+    void loadRecentPosts(false);
   }, [hasAdminAccess, canApprovals]);
 
   useEffect(() => {
@@ -261,6 +356,42 @@ export function AdminView() {
         (l.reason || '').toLowerCase().includes(q)
     );
   }, [auditLogs, auditSearch]);
+
+  const filteredRecentPosts = useMemo(() => {
+    const q = postSearch.trim().toLowerCase();
+    if (!q) return recentPosts;
+    return recentPosts.filter(
+      (p) =>
+        (p.authorName || '').toLowerCase().includes(q) ||
+        (p.category || '').toLowerCase().includes(q) ||
+        (p.content || '').toLowerCase().includes(q) ||
+        (p.visibility || '').toLowerCase().includes(q)
+    );
+  }, [recentPosts, postSearch]);
+
+  const togglePostSelection = (id: string) => {
+    setSelectedPostIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const toggleSelectAllFilteredPosts = () => {
+    const allFilteredIds = filteredRecentPosts.map((p) => p.id);
+    const allChecked =
+      allFilteredIds.length > 0 && allFilteredIds.every((id) => selectedPostIds.has(id));
+    setSelectedPostIds((prev) => {
+      const next = new Set(prev);
+      if (allChecked) {
+        for (const id of allFilteredIds) next.delete(id);
+      } else {
+        for (const id of allFilteredIds) next.add(id);
+      }
+      return next;
+    });
+  };
 
   if (!hasAdminAccess) {
     return (
@@ -485,6 +616,13 @@ export function AdminView() {
     try {
       await deleteDoc(doc(db, 'posts', p.id));
       void notifyLocalRecordDeleted('posts', p.id);
+      setRecentPosts((prev) => prev.filter((item) => item.id !== p.id));
+      setSelectedPostIds((prev) => {
+        const next = new Set(prev);
+        next.delete(p.id);
+        return next;
+      });
+      setCounts((prev) => ({ ...prev, posts: Math.max(0, prev.posts - 1) }));
       await logAdminAction(
         user.uid,
         actorName,
@@ -492,11 +630,50 @@ export function AdminView() {
         'post',
         `${p.authorName}: ${p.content.slice(0, 60)}`
       );
-      toast('Post removed by moderation', 'info');
-      await load();
+      toast(
+        langKey === 'fr' ? 'Publication supprimée' : 'Post removed by moderation',
+        'info'
+      );
     } catch (error) {
       handleFirestoreError(error, OperationType.DELETE, `posts/${p.id}`);
     }
+  };
+
+  const handleDeleteSelectedPosts = async () => {
+    if (!user || !canModerate || deletingSelectedPosts) return;
+    const targets = recentPosts.filter((p) => selectedPostIds.has(p.id));
+    if (targets.length === 0) return;
+    setDeletingSelectedPosts(true);
+    const deletedIds: string[] = [];
+    for (const p of targets) {
+      try {
+        await deleteDoc(doc(db, 'posts', p.id));
+        deletedIds.push(p.id);
+      } catch {
+        // continue with remaining selected posts
+      }
+    }
+    if (deletedIds.length > 0) {
+      const deletedSet = new Set(deletedIds);
+      void notifyLocalRecordDeleted('posts', deletedIds);
+      setRecentPosts((prev) => prev.filter((item) => !deletedSet.has(item.id)));
+      setSelectedPostIds(new Set());
+      setCounts((prev) => ({ ...prev, posts: Math.max(0, prev.posts - deletedIds.length) }));
+      await logAdminAction(
+        user.uid,
+        actorName,
+        'Bulk removed community posts',
+        'post',
+        `${deletedIds.length} post(s)`
+      );
+      toast(
+        langKey === 'fr'
+          ? `${deletedIds.length} publication(s) supprimée(s)`
+          : `${deletedIds.length} post(s) deleted`,
+        'success'
+      );
+    }
+    setDeletingSelectedPosts(false);
   };
 
   const handleToggleOfficialPost = async (p: PostItem) => {
@@ -659,7 +836,15 @@ export function AdminView() {
             {[
               { label: t('home.totalMembers'), val: counts.members, onClick: () => (canUsers ? setTab('users') : setActiveView('members')) },
               { label: t('admin.pendingReqs'), val: counts.requests, onClick: () => (canApprovals ? setTab('approvals') : setActiveView('members')) },
-              { label: t('home.recentPosts'), val: counts.posts, onClick: () => setActiveView('community') },
+              {
+                label: t('home.recentPosts'),
+                val: counts.posts,
+                onClick: () => {
+                  const el = document.getElementById('admin-recent-posts');
+                  if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                  else if (canModerate) setTab('moderation');
+                },
+              },
               { label: t('home.upcomingEvents'), val: counts.events, onClick: () => setActiveView('activities') },
             ].map((c) => (
               <button
@@ -673,6 +858,173 @@ export function AdminView() {
               </button>
             ))}
           </div>
+
+          {/* Recent Publications Management List */}
+          <section
+            id="admin-recent-posts"
+            className="bg-white dark:bg-[#121314] border border-neutral-200 dark:border-[#222427] rounded-xl p-5 space-y-4"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="font-display text-lg font-semibold">
+                  {t('home.recentPosts')} ({recentPosts.length}
+                  {counts.posts > recentPosts.length ? ` / ${counts.posts}` : ''})
+                </h2>
+                <p className="text-xs text-neutral-500">
+                  {langKey === 'fr'
+                    ? 'Recherchez, sélectionnez et gérez ou supprimez les publications récentes.'
+                    : langKey === 'rn'
+                      ? 'Rondera, hitamwo kandi utunganye inyandiko za vuba.'
+                      : 'Search, select, review, or remove recent community publications.'}
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={loadingPosts}
+                  onClick={() => void loadRecentPosts(true)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border border-neutral-300 dark:border-neutral-700 hover:border-[#C92335] disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${loadingPosts ? 'animate-spin' : ''}`} />
+                  {langKey === 'fr' ? 'Actualiser' : langKey === 'rn' ? 'Kuvugurura' : 'Refresh'}
+                </button>
+                {canModerate && selectedPostIds.size > 0 && (
+                  <button
+                    type="button"
+                    disabled={deletingSelectedPosts}
+                    onClick={() => void handleDeleteSelectedPosts()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-[#C92335] hover:bg-[#B51F2C] text-white disabled:opacity-50"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    {deletingSelectedPosts
+                      ? langKey === 'fr'
+                        ? 'Suppression...'
+                        : 'Deleting...'
+                      : langKey === 'fr'
+                        ? `Supprimer (${selectedPostIds.size})`
+                        : `Delete (${selectedPostIds.size})`}
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="flex flex-col sm:flex-row sm:items-center gap-3">
+              <div className="relative flex-1">
+                <Search className="w-4 h-4 text-neutral-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  value={postSearch}
+                  onChange={(e) => setPostSearch(e.target.value)}
+                  placeholder={
+                    langKey === 'fr'
+                      ? 'Rechercher par auteur, catégorie ou texte...'
+                      : langKey === 'rn'
+                        ? 'Rondera umwanditsi canke ijambo...'
+                        : 'Search by author, category, or text...'
+                  }
+                  className="w-full pl-9 pr-3 py-2 text-xs rounded-lg border border-neutral-200 dark:border-[#222427] bg-neutral-50 dark:bg-[#0D0E10]"
+                />
+              </div>
+              {canModerate && filteredRecentPosts.length > 0 && (
+                <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer shrink-0">
+                  <input
+                    type="checkbox"
+                    checked={
+                      filteredRecentPosts.length > 0 &&
+                      filteredRecentPosts.every((p) => selectedPostIds.has(p.id))
+                    }
+                    onChange={toggleSelectAllFilteredPosts}
+                    className="rounded border-neutral-300 text-[#C92335] focus:ring-[#C92335]"
+                  />
+                  {filteredRecentPosts.every((p) => selectedPostIds.has(p.id))
+                    ? langKey === 'fr'
+                      ? 'Tout désélectionner'
+                      : 'Deselect all'
+                    : langKey === 'fr'
+                      ? 'Tout sélectionner'
+                      : 'Select all'}
+                </label>
+              )}
+            </div>
+
+            {filteredRecentPosts.length === 0 ? (
+              <p className="text-sm text-neutral-500 py-4 text-center">
+                {loadingPosts ? t('common.loading') : t('common.noData')}
+              </p>
+            ) : (
+              <div className="max-h-96 overflow-y-auto divide-y divide-neutral-200 dark:divide-[#222427]">
+                {filteredRecentPosts.map((p) => {
+                  const checked = selectedPostIds.has(p.id);
+                  const dateLabel = formatAdminPostDate(p);
+                  return (
+                    <div
+                      key={p.id}
+                      className={`py-3 px-2 flex items-start justify-between gap-3 rounded-lg transition-colors ${
+                        checked ? 'bg-red-50/70 dark:bg-red-950/20' : ''
+                      }`}
+                    >
+                      <div className="flex items-start gap-3 min-w-0 flex-1">
+                        {canModerate && (
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => togglePostSelection(p.id)}
+                            className="mt-1 rounded border-neutral-300 text-[#C92335] focus:ring-[#C92335] shrink-0"
+                          />
+                        )}
+                        {p.imageUrl && (
+                          <img
+                            src={p.imageUrl}
+                            alt=""
+                            className="w-11 h-11 rounded-lg object-cover shrink-0 bg-neutral-100 dark:bg-[#1A1C1F]"
+                          />
+                        )}
+                        <div className="min-w-0 flex-1">
+                          <p className="text-xs text-neutral-500 flex items-center gap-1.5 flex-wrap">
+                            <span className="font-semibold text-neutral-800 dark:text-neutral-200">
+                              {p.authorName || 'Member'}
+                            </span>
+                            <span>· {p.category}</span>
+                            <span>· {p.visibility}</span>
+                            {dateLabel && <span>· {dateLabel}</span>}
+                            {p.isOfficial && (
+                              <span className="text-[#168447] font-semibold">
+                                {langKey === 'fr' ? 'Officiel' : 'Official'}
+                              </span>
+                            )}
+                          </p>
+                          <p className="text-sm text-neutral-800 dark:text-neutral-200 line-clamp-2 mt-0.5">
+                            {p.content || (langKey === 'fr' ? '(Sans texte)' : '(No text)')}
+                          </p>
+                        </div>
+                      </div>
+                      {canModerate && (
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => void handleToggleOfficialPost(p)}
+                            title={p.isOfficial ? 'Remove Official badge' : 'Approve as Official'}
+                            className={`p-1.5 rounded-lg ${
+                              p.isOfficial ? 'text-[#168447]' : 'text-neutral-400 hover:text-[#168447]'
+                            }`}
+                          >
+                            <BadgeCheck className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleDeletePost(p)}
+                            aria-label="Remove post"
+                            className="p-1.5 rounded-lg text-neutral-400 hover:text-[#C92335]"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
 
           {canBranding && (
             <section className="bg-white dark:bg-[#121314] border border-neutral-200 dark:border-[#222427] rounded-xl p-5">
@@ -872,6 +1224,8 @@ export function AdminView() {
                   {Math.round(pushVolume * 100)}%
                 </span>
               </div>
+
+              <NotificationSoundPicker variant="dark" />
 
               <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2">
                 {TEST_NOTIFICATION_SCENARIOS.map((scenario) => (
