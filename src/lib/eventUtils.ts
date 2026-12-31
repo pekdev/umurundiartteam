@@ -1,5 +1,93 @@
 import type { AppView } from './types';
 
+export const EVENT_CATEGORIES = ['slam', 'dance', 'theatre', 'music'] as const;
+export type FilterableEventCategory = (typeof EVENT_CATEGORIES)[number];
+
+export function getEventCategoryLabel(category: string | undefined, lang: string): string {
+  const key = (category || '').toLowerCase();
+  const isFr = lang === 'fr';
+  const isRn = lang === 'rn';
+  switch (key) {
+    case 'slam':
+      return 'Slam';
+    case 'dance':
+      return isFr ? 'Danse' : isRn ? 'Intambo' : 'Dance';
+    case 'theatre':
+      return isFr ? 'Théâtre' : isRn ? 'Ikinamico' : 'Theatre';
+    case 'music':
+      return isFr ? 'Musique' : isRn ? 'Umuziki' : 'Music';
+    case 'other':
+      return isFr ? 'Autre' : isRn ? 'Ikindi' : 'Other';
+    case 'all':
+    default:
+      return isFr ? 'Tout' : isRn ? 'Vyose' : 'All';
+  }
+}
+
+function normalizeSearchText(value: string): string {
+  return value
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+}
+
+const CATEGORY_KEYWORDS: Record<FilterableEventCategory, string[]> = {
+  slam: ['slam', 'poesie', 'poetry', 'spoken word', 'poeme', 'poet'],
+  dance: ['dance', 'danse', 'choreo', 'intore', 'intambo', 'imvyino', 'dancer', 'danseur'],
+  theatre: ['theatre', 'theater', 'drama', 'ikinamico', 'comedy', 'comedie', 'acting', 'scene'],
+  music: [
+    'music',
+    'musique',
+    'concert',
+    'umuziki',
+    'acoustic',
+    'acoustique',
+    'song',
+    'chanson',
+    'studio',
+    'ingoma',
+    'tambour',
+    'drum',
+    'vocal',
+  ],
+};
+
+export function inferEventCategory(event: {
+  category?: string;
+  title?: string;
+  description?: string;
+}): FilterableEventCategory | null {
+  const explicit = (event.category || '').toLowerCase();
+  if (
+    explicit === 'slam' ||
+    explicit === 'dance' ||
+    explicit === 'theatre' ||
+    explicit === 'music'
+  ) {
+    return explicit;
+  }
+  if (explicit === 'other') return null;
+
+  const haystack = normalizeSearchText(`${event.title || ''} ${event.description || ''}`);
+  if (!haystack.trim()) return null;
+
+  for (const cat of EVENT_CATEGORIES) {
+    if (CATEGORY_KEYWORDS[cat].some((kw) => haystack.includes(kw))) {
+      return cat;
+    }
+  }
+  return null;
+}
+
+export function matchesEventCategory(
+  event: { category?: string; title?: string; description?: string },
+  filter: string
+): boolean {
+  if (!filter || filter === 'all') return true;
+  const resolved = inferEventCategory(event);
+  return resolved === filter;
+}
+
 export function getEventTypeLabel(type: string | undefined, lang: string): string {
   const key = (type || 'event').toLowerCase();
   const isFr = lang === 'fr';

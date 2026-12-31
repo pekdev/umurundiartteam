@@ -23,12 +23,18 @@ import {
   Copy,
   ExternalLink,
   FileBarChart2,
+  LayoutGrid,
   List,
   MapPin,
+  Mic,
+  Music2,
   Pencil,
   Plus,
   QrCode,
   RefreshCw,
+  RotateCcw,
+  Sparkles,
+  Theater,
   Trash2,
   Users,
 } from 'lucide-react';
@@ -39,12 +45,17 @@ import { Modal } from '../components/Modal';
 import { useApp } from '../context/AppContext';
 import { BRAND_ASSETS, formatFbu, MEDIA_PRESETS } from '../lib/assets';
 import {
+  EVENT_CATEGORIES,
   EVENT_UPDATED_EVENT,
+  type FilterableEventCategory,
   formatEventDate,
+  getEventCategoryLabel,
   getEventStatusLabel,
   getEventTypeLabel,
   getTodayIsoDate,
   getWeekdayLabels,
+  inferEventCategory,
+  matchesEventCategory,
 } from '../lib/eventUtils';
 import { db, handleFirestoreError, isFirestoreOfflineError, OperationType } from '../lib/firebase';
 import { buildEventDirectUrl, buildGoogleMapsUrl } from '../lib/qrLinks';
@@ -63,7 +74,7 @@ import {
   syncSqliteCollection,
 } from '../lib/sqliteDb';
 import { pullSqlSnapshotToSqlite, upsertSqlRecord } from '../lib/sqlSync';
-import type { AttendanceRecord, EventItem, EventReport } from '../lib/types';
+import type { AttendanceRecord, EventCategory, EventItem, EventReport } from '../lib/types';
 
 function sortEventsByDate(list: EventItem[]): EventItem[] {
   return [...list].sort((a, b) => (a.date || '9999-99-99').localeCompare(b.date || '9999-99-99'));
@@ -86,6 +97,7 @@ export function ActivitiesView() {
     sortEventsByDate(readCacheStale<EventItem[]>('events_v1') || [])
   );
   const [typeFilter, setTypeFilter] = useState('all');
+  const [categoryFilter, setCategoryFilter] = useState<'all' | FilterableEventCategory>('all');
   const [viewMode, setViewMode] = useState<'cards' | 'calendar'>('cards');
   const [calCursor, setCalCursor] = useState(() => {
     const d = new Date();
@@ -103,6 +115,7 @@ export function ActivitiesView() {
   const [editingEvent, setEditingEvent] = useState<EventItem | null>(null);
   const [title, setTitle] = useState('');
   const [type, setType] = useState<EventItem['type']>('event');
+  const [category, setCategory] = useState<EventCategory>('other');
   const [location, setLocation] = useState('');
   const [date, setDate] = useState(() => getTodayIsoDate());
   const [time, setTime] = useState('16:00');
@@ -277,6 +290,7 @@ export function ActivitiesView() {
     setEditingEvent(null);
     setTitle('');
     setType('event');
+    setCategory(categoryFilter !== 'all' ? categoryFilter : 'other');
     setLocation('');
     setDate(getTodayIsoDate());
     setTime('16:00');
@@ -292,6 +306,7 @@ export function ActivitiesView() {
     setEditingEvent(ev);
     setTitle(ev.title || '');
     setType(ev.type || 'event');
+    setCategory(ev.category || inferEventCategory(ev) || 'other');
     setLocation(ev.location || '');
     setDate(ev.date || getTodayIsoDate());
     setTime(ev.time || '16:00');
@@ -321,6 +336,7 @@ export function ActivitiesView() {
         const patch = {
           title: cleanTitle,
           type,
+          category,
           description: cleanDescription,
           location: cleanLocation,
           date,
@@ -354,6 +370,7 @@ export function ActivitiesView() {
         const payload = {
           title: cleanTitle,
           type,
+          category,
           description: cleanDescription,
           location: cleanLocation,
           date,
@@ -553,7 +570,33 @@ export function ActivitiesView() {
     }
   };
 
-  const filtered = typeFilter === 'all' ? events : events.filter((e) => e.type === typeFilter);
+  const typeFiltered = typeFilter === 'all' ? events : events.filter((e) => e.type === typeFilter);
+  const filtered = typeFiltered.filter((e) => matchesEventCategory(e, categoryFilter));
+  const hasActiveFilters = typeFilter !== 'all' || categoryFilter !== 'all';
+
+  const categoryCounts: Record<'all' | FilterableEventCategory, number> = {
+    all: typeFiltered.length,
+    slam: typeFiltered.filter((e) => matchesEventCategory(e, 'slam')).length,
+    dance: typeFiltered.filter((e) => matchesEventCategory(e, 'dance')).length,
+    theatre: typeFiltered.filter((e) => matchesEventCategory(e, 'theatre')).length,
+    music: typeFiltered.filter((e) => matchesEventCategory(e, 'music')).length,
+  };
+
+  const getCategoryIcon = (cat: 'all' | FilterableEventCategory) => {
+    switch (cat) {
+      case 'slam':
+        return Mic;
+      case 'dance':
+        return Sparkles;
+      case 'theatre':
+        return Theater;
+      case 'music':
+        return Music2;
+      case 'all':
+      default:
+        return LayoutGrid;
+    }
+  };
 
   // Calendar Grid Calculations
   const year = calCursor.getFullYear();
@@ -620,21 +663,84 @@ export function ActivitiesView() {
         </div>
       </div>
 
-      <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
-        {(['all', 'festival', 'event', 'workshop', 'rehearsal', 'meeting'] as const).map((tp) => (
-          <button
-            key={tp}
-            type="button"
-            onClick={() => setTypeFilter(tp)}
-            className={`px-3.5 py-2 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
-              typeFilter === tp
-                ? 'bg-neutral-900 dark:bg-white text-white dark:text-neutral-900'
-                : 'bg-white dark:bg-[#121314] border border-neutral-200 dark:border-[#222427] text-neutral-600 dark:text-neutral-300'
-            }`}
+      <div className="space-y-3 bg-white dark:bg-[#121314] border border-neutral-200 dark:border-[#222427] rounded-xl p-3.5 sm:p-4">
+        <div className="flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-3">
+          <span className="text-[11px] font-semibold uppercase tracking-wider text-neutral-500 dark:text-neutral-400 shrink-0 sm:w-20">
+            {pick('Category', 'Catégorie', 'Ubwoko')}
+          </span>
+          <div
+            role="tablist"
+            aria-label={pick('Filter events by category', 'Filtrer par catégorie', 'Hitamo ubwoko')}
+            className="flex items-center gap-1.5 overflow-x-auto pb-0.5 flex-1"
           >
-            {tp === 'all' ? pick('All', 'Tout', 'Vyose') : getEventTypeLabel(tp, language)}
-          </button>
-        ))}
+            {(['all', ...EVENT_CATEGORIES] as const).map((cat) => {
+              const Icon = getCategoryIcon(cat);
+              const active = categoryFilter === cat;
+              const count = categoryCounts[cat];
+              return (
+                <button
+                  key={cat}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => setCategoryFilter(cat)}
+                  className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 transition-colors border ${
+                    active
+                      ? 'bg-[#C92335] border-[#C92335] text-white shadow-xs'
+                      : 'bg-neutral-50 dark:bg-[#181A1D] border-neutral-200 dark:border-[#26292D] text-neutral-700 dark:text-neutral-300 hover:border-[#C92335]/50 hover:text-[#C92335] dark:hover:text-[#E54B5C]'
+                  }`}
+                >
+                  <Icon className="w-3.5 h-3.5 shrink-0" />
+                  <span>{getEventCategoryLabel(cat, language)}</span>
+                  <span
+                    className={`font-mono text-[11px] tabular-nums px-1.5 py-0.5 rounded ${
+                      active
+                        ? 'bg-white/20 text-white'
+                        : 'bg-neutral-200/70 dark:bg-[#23262A] text-neutral-600 dark:text-neutral-400'
+                    }`}
+                  >
+                    {count}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+          {hasActiveFilters && (
+            <button
+              type="button"
+              onClick={() => {
+                setTypeFilter('all');
+                setCategoryFilter('all');
+              }}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium text-neutral-500 hover:text-[#C92335] dark:text-neutral-400 dark:hover:text-[#E54B5C] whitespace-nowrap shrink-0 self-start sm:self-center transition-colors"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              {pick('Reset', 'Réinitialiser', 'Subiza')}
+            </button>
+          )}
+        </div>
+
+        <div className="flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-3 pt-2.5 border-t border-neutral-100 dark:border-[#1E2024]">
+          <span className="text-[11px] font-semibold uppercase tracking-wider text-neutral-500 dark:text-neutral-400 shrink-0 sm:w-20">
+            {pick('Format', 'Format', 'Imitunganyirize')}
+          </span>
+          <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+            {(['all', 'festival', 'event', 'workshop', 'rehearsal', 'meeting'] as const).map((tp) => (
+              <button
+                key={tp}
+                type="button"
+                onClick={() => setTypeFilter(tp)}
+                className={`px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+                  typeFilter === tp
+                    ? 'bg-neutral-900 dark:bg-white text-white dark:text-neutral-900'
+                    : 'bg-neutral-50 dark:bg-[#181A1D] border border-neutral-200 dark:border-[#26292D] text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-[#1F2226]'
+                }`}
+              >
+                {tp === 'all' ? pick('All', 'Tout', 'Vyose') : getEventTypeLabel(tp, language)}
+              </button>
+            ))}
+          </div>
+        </div>
       </div>
 
       {viewMode === 'calendar' ? (
@@ -705,7 +811,36 @@ export function ActivitiesView() {
           ))}
         </div>
       ) : filtered.length === 0 ? (
-        <p className="py-12 text-center text-sm text-neutral-500">{t('activities.noEvents')}</p>
+        <div className="py-12 px-4 text-center bg-white dark:bg-[#121314] border border-dashed border-neutral-200 dark:border-[#26292D] rounded-xl space-y-3">
+          <p className="text-sm text-neutral-500 dark:text-neutral-400">
+            {hasActiveFilters
+              ? pick(
+                  `No events match the selected filters${
+                    categoryFilter !== 'all' ? ` (${getEventCategoryLabel(categoryFilter, language)})` : ''
+                  }.`,
+                  `Aucun événement ne correspond aux filtres sélectionnés${
+                    categoryFilter !== 'all' ? ` (${getEventCategoryLabel(categoryFilter, language)})` : ''
+                  }.`,
+                  `Nta gikorwa gihura n’ivyo wahisemwo${
+                    categoryFilter !== 'all' ? ` (${getEventCategoryLabel(categoryFilter, language)})` : ''
+                  }.`
+                )
+              : t('activities.noEvents')}
+          </p>
+          {hasActiveFilters && (
+            <button
+              type="button"
+              onClick={() => {
+                setTypeFilter('all');
+                setCategoryFilter('all');
+              }}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-medium bg-neutral-900 dark:bg-white text-white dark:text-neutral-900 hover:opacity-90 transition-opacity"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              {pick('Clear filters', 'Effacer les filtres', 'Futa amahitamo')}
+            </button>
+          )}
+        </div>
       ) : (
         <div className="grid md:grid-cols-2 lg:grid-cols-3 gap-5">
           {filtered.map((ev) => {
@@ -755,7 +890,19 @@ export function ActivitiesView() {
                   <p className="text-xs text-neutral-500 dark:text-neutral-400">
                     <span className="font-medium text-[#C92335] dark:text-[#E54B5C]">
                       {getEventTypeLabel(ev.type, language)}
-                    </span>{' '}
+                    </span>
+                    {(() => {
+                      const cat = inferEventCategory(ev);
+                      return cat ? (
+                        <>
+                          {' '}
+                          ·{' '}
+                          <span className="font-medium text-[#168447] dark:text-[#44B878]">
+                            {getEventCategoryLabel(cat, language)}
+                          </span>
+                        </>
+                      ) : null;
+                    })()}{' '}
                     · {formatEventDate(ev.date, language)} ·{' '}
                     {ev.time || pick('Time TBA', 'Heure à confirmer', 'Isaha ntiramenyekana')}
                   </p>
@@ -819,8 +966,12 @@ export function ActivitiesView() {
             />
             <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-neutral-500">
               <span className="font-medium text-[#C92335] dark:text-[#E54B5C]">
-                {getEventTypeLabel(detailEvent.type, language)} ·{' '}
-                {getEventStatusLabel(detailEvent.status, language)}
+                {getEventTypeLabel(detailEvent.type, language)}
+                {(() => {
+                  const cat = inferEventCategory(detailEvent);
+                  return cat ? ` · ${getEventCategoryLabel(cat, language)}` : '';
+                })()}{' '}
+                · {getEventStatusLabel(detailEvent.status, language)}
               </span>
               <span className="inline-flex items-center gap-1">
                 <CalendarDays className="w-3.5 h-3.5" />
@@ -1105,10 +1256,11 @@ export function ActivitiesView() {
             )}
             className="w-full rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-[#191B1E] px-3 py-2.5 text-sm"
           />
-          <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+          <div className="grid grid-cols-2 gap-3">
             <select
               value={type}
               onChange={(e) => setType(e.target.value as EventItem['type'])}
+              aria-label={pick('Event format', 'Format de l’événement', 'Imitunganyirize')}
               className="rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-[#191B1E] px-3 py-2 text-sm"
             >
               {(['event', 'festival', 'workshop', 'rehearsal', 'meeting'] as const).map((tp) => (
@@ -1116,6 +1268,19 @@ export function ActivitiesView() {
                   {getEventTypeLabel(tp, language)}
                 </option>
               ))}
+            </select>
+            <select
+              value={category}
+              onChange={(e) => setCategory(e.target.value as EventCategory)}
+              aria-label={pick('Artistic category', 'Catégorie artistique', 'Ubwoko bw’ubugeni')}
+              className="rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-[#191B1E] px-3 py-2 text-sm"
+            >
+              {EVENT_CATEGORIES.map((cat) => (
+                <option key={cat} value={cat}>
+                  {getEventCategoryLabel(cat, language)}
+                </option>
+              ))}
+              <option value="other">{getEventCategoryLabel('other', language)}</option>
             </select>
             <select
               value={visibility}
@@ -1128,7 +1293,7 @@ export function ActivitiesView() {
             <select
               value={status}
               onChange={(e) => setStatus(e.target.value as EventItem['status'])}
-              className="col-span-2 sm:col-span-1 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-[#191B1E] px-3 py-2 text-sm"
+              className="rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-[#191B1E] px-3 py-2 text-sm"
             >
               {(['upcoming', 'ongoing', 'completed', 'cancelled'] as const).map((st) => (
                 <option key={st} value={st}>

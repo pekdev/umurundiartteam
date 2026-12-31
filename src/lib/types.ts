@@ -264,10 +264,13 @@ export interface FollowItem {
   createdAt?: Timestamp;
 }
 
+export type EventCategory = 'slam' | 'dance' | 'theatre' | 'music' | 'other';
+
 export interface EventItem {
   id: string;
   title: string;
   type: 'event' | 'festival' | 'meeting' | 'rehearsal' | 'workshop';
+  category?: EventCategory;
   description: string;
   location: string;
   date: string;
