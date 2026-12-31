@@ -1,18 +1,67 @@
 import type { Timestamp } from 'firebase/firestore';
 import type { ReactNode } from 'react';
 
-export function formatRelativeDate(ts?: Timestamp): string {
-  if (!ts?.toDate) return 'Just now';
-  const date = ts.toDate();
-  const diffSec = Math.max(0, Math.floor((Date.now() - date.getTime()) / 1000));
-  if (diffSec < 60) return 'Just now';
+export function timestampToMillis(raw: unknown): number {
+  if (!raw) return 0;
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : 0;
+  if (typeof raw === 'string') {
+    const parsed = Date.parse(raw);
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+  if (typeof raw === 'object') {
+    const obj = raw as {
+      toMillis?: () => number;
+      toDate?: () => Date;
+      seconds?: number;
+      _seconds?: number;
+      nanoseconds?: number;
+    };
+    if (typeof obj.toMillis === 'function') {
+      try {
+        return obj.toMillis();
+      } catch {
+        return 0;
+      }
+    }
+    if (typeof obj.toDate === 'function') {
+      try {
+        return obj.toDate().getTime();
+      } catch {
+        return 0;
+      }
+    }
+    const sec = typeof obj.seconds === 'number' ? obj.seconds : obj._seconds;
+    if (typeof sec === 'number') {
+      return sec * 1000 + Math.round((obj.nanoseconds || 0) / 1e6);
+    }
+  }
+  return 0;
+}
+
+export function formatRelativeDate(ts?: Timestamp | unknown, lang = 'en'): string {
+  const ms = timestampToMillis(ts);
+  if (!ms) {
+    return lang === 'fr' ? 'Récemment' : lang === 'rn' ? 'Vuba' : 'Recently';
+  }
+  const date = new Date(ms);
+  const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (diffSec < 60) {
+    return lang === 'fr' ? 'À l’instant' : lang === 'rn' ? 'Ubu' : 'Just now';
+  }
   const diffMin = Math.floor(diffSec / 60);
-  if (diffMin < 60) return `${diffMin}m ago`;
+  if (diffMin < 60) {
+    return lang === 'fr' ? `Il y a ${diffMin} min` : lang === 'rn' ? `Haheze iminota ${diffMin}` : `${diffMin}m ago`;
+  }
   const diffHr = Math.floor(diffMin / 60);
-  if (diffHr < 24) return `${diffHr}h ago`;
+  if (diffHr < 24) {
+    return lang === 'fr' ? `Il y a ${diffHr} h` : lang === 'rn' ? `Haheze amasaha ${diffHr}` : `${diffHr}h ago`;
+  }
   const diffDay = Math.floor(diffHr / 24);
-  if (diffDay < 7) return `${diffDay}d ago`;
-  return date.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+  if (diffDay < 7) {
+    return lang === 'fr' ? `Il y a ${diffDay} j` : lang === 'rn' ? `Haheze imisi ${diffDay}` : `${diffDay}d ago`;
+  }
+  const locale = lang === 'fr' ? 'fr-FR' : lang === 'rn' ? 'fr-BI' : 'en-US';
+  return date.toLocaleDateString(locale, { month: 'short', day: 'numeric', year: 'numeric' });
 }
 
 export function extractHashtags(text: string, manualRaw = ''): string[] {

@@ -188,7 +188,7 @@ export function PostCard({
             <div className="flex items-center gap-1.5 text-[11px] text-neutral-500 dark:text-neutral-400 flex-wrap">
               <span>{post.authorDiscipline || post.category}</span>
               <span>·</span>
-              <span>{formatRelativeDate(post.createdAt)}</span>
+              <span>{formatRelativeDate(post.createdAt, language)}</span>
               <span>·</span>
               <span className="inline-flex items-center gap-1">
                 <AudienceIcon className="w-3 h-3" />

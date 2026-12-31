@@ -40,12 +40,30 @@ import {
   setCachedLikedIds,
   writeCache,
 } from '../lib/readCache';
-import { readSqliteCollection, syncSqliteCollection } from '../lib/sqliteDb';
+import { readSqliteCollection, notifyLocalRecordDeleted, syncSqliteCollection } from '../lib/sqliteDb';
+import { pullSqlSnapshotToSqlite, upsertSqlRecord } from '../lib/sqlSync';
+import { timestampToMillis } from '../components/social/textFormat';
 import type { AboutSettings, AboutShowcaseItem, GalleryItem, PostItem } from '../lib/types';
+
+function dedupePosts(list: PostItem[]): PostItem[] {
+  const sorted = [...list].sort((a, b) => timestampToMillis(b.createdAt) - timestampToMillis(a.createdAt));
+  const seen = new Set<string>();
+  const out: PostItem[] = [];
+  for (const p of sorted) {
+    const key = `${p.authorUid || ''}::${p.category || ''}::${(p.content || '').trim().toLowerCase()}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(p);
+  }
+  return out;
+}
 
 export function GalleryView() {
   const { t } = useTranslation();
-  const { user, isAdmin, openLightbox, openComposer, openAuthModal, setActiveView, toast } = useApp();
+  const { user, isAdmin, language, openLightbox, openComposer, openAuthModal, setActiveView, toast } = useApp();
+  const isFr = language === 'fr';
+  const isRn = language === 'rn';
+  const pick = (en: string, fr: string, rn: string) => (isFr ? fr : isRn ? rn : en);
   const fileRef = useRef<HTMLInputElement | null>(null);
   const checkedLikesRef = useRef<Set<string>>(new Set());
   const [items, setItems] = useState<GalleryItem[]>(() => readCacheStale<GalleryItem[]>('gallery_v1') || []);
@@ -71,9 +89,18 @@ export function GalleryView() {
 
   const load = async (force = false) => {
     if (!force) {
-      const fresh = readCache<GalleryItem[]>('gallery_v1', 30 * 60 * 1000);
-      if (fresh) {
+      const fresh = readCache<GalleryItem[]>('gallery_v1', 5 * 60 * 1000);
+      if (fresh && fresh.length > 0) {
         setItems(fresh);
+        setLoading(false);
+        return;
+      }
+      // Pull shared Cloud SQL snapshot first so visitors and admins see identical gallery items
+      const scope = user ? (isAdmin ? 'admin' : 'user') : 'public';
+      const sqlSnap = await pullSqlSnapshotToSqlite(scope);
+      if (sqlSnap && Array.isArray(sqlSnap.gallery) && sqlSnap.gallery.length > 0) {
+        setItems(sqlSnap.gallery);
+        writeCache('gallery_v1', sqlSnap.gallery);
         setLoading(false);
         return;
       }
@@ -134,37 +161,42 @@ export function GalleryView() {
     };
     window.addEventListener('umurundi:about-updated', onAboutUpdated);
 
-    // Load featured photo posts from local cache/SQLite first instead of a live posts listener
+    // Load featured photo posts from shared Cloud SQL snapshot first, then cache/SQLite/Firestore, always deduplicated
     let active = true;
     const loadFeaturedPosts = async () => {
       const filterMedia = (list: PostItem[]) =>
-        list
-          .filter(
+        dedupePosts(
+          list.filter(
             (p) =>
-              p.visibility === 'public' &&
+              (!p.visibility || p.visibility === 'public') &&
               (Boolean(p.imageUrl) || (p.mediaUrls && p.mediaUrls.length > 0))
           )
-          .slice(0, 6);
+        ).slice(0, 6);
+
+      const scope = user ? (isAdmin ? 'admin' : 'user') : 'public';
+      const sqlSnap = await pullSqlSnapshotToSqlite(scope);
+      if (sqlSnap && Array.isArray(sqlSnap.posts) && sqlSnap.posts.length > 0) {
+        const filtered = filterMedia(sqlSnap.posts);
+        if (active) setFeedPosts(filtered);
+        return;
+      }
+
+      const sqPosts = await readSqliteCollection<PostItem>('posts');
+      if (sqPosts.length > 0) {
+        if (active) setFeedPosts(filterMedia(sqPosts));
+        return;
+      }
 
       const cachedPosts = readCacheStale<PostItem[]>('community_posts_v1');
       if (cachedPosts && cachedPosts.length > 0) {
         if (active) setFeedPosts(filterMedia(cachedPosts));
         return;
       }
-      const sqPosts = await readSqliteCollection<PostItem>('posts');
-      if (sqPosts.length > 0) {
-        if (active) setFeedPosts(filterMedia(sqPosts));
-        return;
-      }
+
       if (isQuotaExceededRecently()) return;
       try {
         const snap = await getDocs(
-          query(
-            collection(db, 'posts'),
-            where('visibility', '==', 'public'),
-            orderBy('createdAt', 'desc'),
-            limit(10)
-          )
+          query(collection(db, 'posts'), where('visibility', '==', 'public'), limit(20))
         );
         markFirestoreHealthy();
         const list = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<PostItem, 'id'>) }));
@@ -179,7 +211,7 @@ export function GalleryView() {
       active = false;
       window.removeEventListener('umurundi:about-updated', onAboutUpdated);
     };
-  }, []);
+  }, [user, isAdmin]);
 
   useEffect(() => {
     if (!user) {
@@ -259,20 +291,24 @@ export function GalleryView() {
     e.preventDefault();
     if (!user || !isAdmin || !mediaUrl.trim()) return;
     try {
-      await addDoc(collection(db, 'gallery'), {
+      const payload = {
         title: title.trim().slice(0, 120),
         album: album.trim().slice(0, 80),
-        mediaType: 'photo',
+        mediaType: 'photo' as const,
         category,
         mediaUrl: mediaUrl.trim(),
         caption: caption.trim().slice(0, 400),
         uploadedBy: user.uid,
+      };
+      const ref = await addDoc(collection(db, 'gallery'), {
+        ...payload,
         createdAt: serverTimestamp(),
       });
+      void upsertSqlRecord('gallery', ref.id, { id: ref.id, ...payload });
       setCreateOpen(false);
       setTitle('');
       setCaption('');
-      toast('Media added to gallery', 'success');
+      toast(pick('Media added to gallery', 'Média ajouté à la galerie', 'Ifoto yongeweko'), 'success');
       await load(true);
     } catch (error) {
       handleFirestoreError(error, OperationType.CREATE, 'gallery');
@@ -287,7 +323,11 @@ export function GalleryView() {
         <div>
           <h1 className="font-display text-2xl font-bold">{t('nav.gallery')}</h1>
           <p className="text-sm text-neutral-500 dark:text-neutral-400">
-            Visual archive of stage performances, rehearsals, cultural festivals, and exhibitions.
+            {pick(
+              'Visual archive of stage performances, rehearsals, cultural festivals, and exhibitions.',
+              'Archive visuelle des spectacles, répétitions, festivals culturels et expositions.',
+              'Amafoto y’ibiteramo, imyimenyerezo, amasabukuru n’ivyerekanwa.'
+            )}
           </p>
         </div>
         {isAdmin && (
@@ -297,7 +337,7 @@ export function GalleryView() {
               onClick={() => openComposer({ defaultPostType: 'photo' })}
               className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 rounded-lg text-xs sm:text-sm font-medium border border-neutral-300 dark:border-neutral-700 whitespace-nowrap"
             >
-              Share Photo Post
+              {pick('Share Photo Post', 'Publier une photo', 'Shira ifoto')}
             </button>
             <button
               type="button"
@@ -398,7 +438,8 @@ export function GalleryView() {
                     type="button"
                     onClick={async () => {
                       await deleteDoc(doc(db, 'gallery', item.id));
-                      toast('Removed from gallery', 'info');
+                      await notifyLocalRecordDeleted('gallery', item.id);
+                      toast(pick('Removed from gallery', 'Supprimé de la galerie', 'Yasibwe'), 'info');
                       await load(true);
                     }}
                     aria-label={t('common.delete')}
@@ -416,13 +457,15 @@ export function GalleryView() {
       {feedPosts.length > 0 && (
         <section className="space-y-4 pt-6 border-t border-neutral-200 dark:border-[#222427]">
           <div className="flex items-center justify-between">
-            <h2 className="font-display text-lg font-bold">From Community Feed</h2>
+            <h2 className="font-display text-lg font-bold">
+              {pick('From Community Feed', 'Publications photo de la communauté', 'Bivuye mu kibano')}
+            </h2>
             <button
               type="button"
               onClick={() => setActiveView('community')}
               className="text-xs font-medium text-[#168447] hover:underline"
             >
-              View News Feed
+              {pick('View News Feed', 'Voir le fil d’actualités', 'Raba amakuru')}
             </button>
           </div>
           <div className="grid md:grid-cols-2 gap-5">

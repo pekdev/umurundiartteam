@@ -26,6 +26,13 @@ import { useApp } from '../context/AppContext';
 import { DEFAULT_SHOWCASE_ITEMS, setGalleryPresetFilter } from '../lib/aboutData';
 import { BRAND_ASSETS } from '../lib/assets';
 import { CACHE_SYNCED_EVENT } from '../lib/cacheReset';
+import {
+  EVENT_UPDATED_EVENT,
+  formatEventDate,
+  getEventTypeLabel,
+  navigateToEvent,
+} from '../lib/eventUtils';
+import { getAnnouncementKindLabel } from './CommunicationsView';
 import { db } from '../lib/firebase';
 import {
   isQuotaExceededError,
@@ -104,9 +111,18 @@ function normalizeDashboardPayload(payload: DashboardCachePayload): DashboardCac
     .filter((e) => !e.visibility || e.visibility === 'public')
     .sort((a, b) => (a.date || '9999-99-99').localeCompare(b.date || '9999-99-99'));
 
-  const posts = [...(payload.posts || [])]
+  const sortedPosts = [...(payload.posts || [])]
     .filter((p) => !p.visibility || p.visibility === 'public')
     .sort((a, b) => toMillis(b.createdAt) - toMillis(a.createdAt));
+
+  const seenPostKeys = new Set<string>();
+  const posts: PostItem[] = [];
+  for (const p of sortedPosts) {
+    const key = `${p.authorUid || ''}::${p.category || ''}::${(p.content || '').trim().toLowerCase()}`;
+    if (seenPostKeys.has(key)) continue;
+    seenPostKeys.add(key);
+    posts.push(p);
+  }
 
   const announcements = [...(payload.announcements || [])]
     .filter((a) => !a.audience || a.audience === 'public')
@@ -627,11 +643,31 @@ export function DashboardView() {
         detail.syncedAt
       );
     };
+    const onEventsUpdated = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ event?: EventItem; deletedId?: string }>).detail;
+      if (!detail) return;
+      if (detail.deletedId) {
+        setEvents((prev) => prev.filter((e) => e.id !== detail.deletedId));
+      } else if (detail.event?.id) {
+        setEvents((prev) => {
+          const exists = prev.some((e) => e.id === detail.event!.id);
+          const next =
+            !detail.event!.visibility || detail.event!.visibility === 'public'
+              ? exists
+                ? prev.map((e) => (e.id === detail.event!.id ? { ...e, ...detail.event! } : e))
+                : [...prev, detail.event!]
+              : prev.filter((e) => e.id !== detail.event!.id);
+          return next.sort((a, b) => (a.date || '9999-99-99').localeCompare(b.date || '9999-99-99'));
+        });
+      }
+    };
     window.addEventListener(LOCAL_RECORD_DELETED_EVENT, onDeleted);
     window.addEventListener(CACHE_SYNCED_EVENT, onCacheSynced);
+    window.addEventListener(EVENT_UPDATED_EVENT, onEventsUpdated);
     return () => {
       window.removeEventListener(LOCAL_RECORD_DELETED_EVENT, onDeleted);
       window.removeEventListener(CACHE_SYNCED_EVENT, onCacheSynced);
+      window.removeEventListener(EVENT_UPDATED_EVENT, onEventsUpdated);
     };
   }, [analytics?.lastSyncedAt, events, members, posts, projects, refreshAnalyticsFromLocal]);
 
@@ -1017,25 +1053,30 @@ export function DashboardView() {
                   <button
                     key={ev.id}
                     type="button"
-                    onClick={() => setActiveView('activities')}
+                    onClick={() => navigateToEvent(ev.id, setActiveView)}
                     className="w-full text-left py-4 first:pt-0 last:pb-0 flex items-center gap-3.5 sm:gap-4 group min-w-0"
                   >
                     <div className="w-20 h-16 sm:w-24 sm:h-[72px] rounded-lg overflow-hidden bg-neutral-100 dark:bg-[#1A1C1F] shrink-0">
                       <MediaImage
                         src={ev.coverUrl || BRAND_ASSETS.heroStage}
-                        alt=""
+                        alt={ev.title}
                         className="w-full h-full object-cover group-hover:scale-[1.03] transition-transform duration-200"
                       />
                     </div>
                     <div className="min-w-0 flex-1">
                       <p className="text-xs text-neutral-500 dark:text-neutral-400">
-                        <span className="capitalize">{ev.type}</span> · {ev.date} · {ev.time || 'TBA'}
+                        <span className="font-medium text-[#C92335] dark:text-[#E54B5C]">
+                          {getEventTypeLabel(ev.type, language)}
+                        </span>{' '}
+                        · {formatEventDate(ev.date, language)} ·{' '}
+                        {ev.time || pick('Time TBA', 'Heure à confirmer', 'Isaha ntiramenyekana')}
                       </p>
                       <h3 className="text-sm sm:text-[15px] font-semibold text-neutral-900 dark:text-white group-hover:text-[#C92335] transition-colors truncate mt-0.5">
                         {ev.title}
                       </h3>
-                      <p className="text-xs text-neutral-500 dark:text-neutral-400 truncate mt-0.5">
-                        {ev.location}
+                      <p className="text-xs text-neutral-500 dark:text-neutral-400 truncate mt-0.5 flex items-center gap-1">
+                        <MapPin className="w-3 h-3 shrink-0 opacity-70" />
+                        <span className="truncate">{ev.location}</span>
                       </p>
                     </div>
                     <ArrowRight className="w-4 h-4 text-neutral-300 dark:text-neutral-600 group-hover:text-[#C92335] shrink-0 hidden sm:block transition-colors" />
@@ -1149,10 +1190,10 @@ export function DashboardView() {
                     <p className="text-xs text-neutral-500 dark:text-neutral-400">
                       <span
                         className={
-                          a.priority === 'urgent' ? 'text-[#C92335] font-semibold' : 'capitalize'
+                          a.priority === 'urgent' ? 'text-[#C92335] font-semibold' : 'font-medium text-[#168447] dark:text-[#44B878]'
                         }
                       >
-                        {a.kind}
+                        {getAnnouncementKindLabel(a.kind, language)}
                       </span>{' '}
                       · {a.authorName}
                     </p>

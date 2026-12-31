@@ -1,10 +1,9 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   addDoc,
   collection,
   deleteDoc,
   doc,
-  getDoc,
   getDocs,
   increment,
   limit,
@@ -12,6 +11,7 @@ import {
   query,
   serverTimestamp,
   setDoc,
+  updateDoc,
   where,
   writeBatch,
 } from 'firebase/firestore';
@@ -25,8 +25,10 @@ import {
   FileBarChart2,
   List,
   MapPin,
+  Pencil,
   Plus,
   QrCode,
+  RefreshCw,
   Trash2,
   Users,
 } from 'lucide-react';
@@ -36,7 +38,15 @@ import { MediaImage } from '../components/MediaImage';
 import { Modal } from '../components/Modal';
 import { useApp } from '../context/AppContext';
 import { BRAND_ASSETS, formatFbu, MEDIA_PRESETS } from '../lib/assets';
-import { db, handleFirestoreError, OperationType } from '../lib/firebase';
+import {
+  EVENT_UPDATED_EVENT,
+  formatEventDate,
+  getEventStatusLabel,
+  getEventTypeLabel,
+  getTodayIsoDate,
+  getWeekdayLabels,
+} from '../lib/eventUtils';
+import { db, handleFirestoreError, isFirestoreOfflineError, OperationType } from '../lib/firebase';
 import { buildEventDirectUrl, buildGoogleMapsUrl } from '../lib/qrLinks';
 import {
   isQuotaExceededError,
@@ -47,16 +57,34 @@ import {
   readCacheStale,
   writeCache,
 } from '../lib/readCache';
-import { notifyLocalRecordDeleted } from '../lib/sqliteDb';
+import {
+  notifyLocalRecordDeleted,
+  readSqliteCollection,
+  syncSqliteCollection,
+} from '../lib/sqliteDb';
+import { pullSqlSnapshotToSqlite, upsertSqlRecord } from '../lib/sqlSync';
 import type { AttendanceRecord, EventItem, EventReport } from '../lib/types';
+
+function sortEventsByDate(list: EventItem[]): EventItem[] {
+  return [...list].sort((a, b) => (a.date || '9999-99-99').localeCompare(b.date || '9999-99-99'));
+}
 
 export function ActivitiesView() {
   const { t } = useTranslation();
-  const { user, profile, can, toast, openLightbox } = useApp();
-  const canCreateActivity = can('activities.create');
-  const canDeleteActivity = can('activities.delete');
-  const canManageReports = can('activities.report');
-  const [events, setEvents] = useState<EventItem[]>(() => readCacheStale<EventItem[]>('events_v1') || []);
+  const { user, profile, isAdmin, can, toast, openLightbox, language } = useApp();
+  const isFr = language === 'fr';
+  const isRn = language === 'rn';
+  const pick = (en: string, fr: string, rn: string) => (isFr ? fr : isRn ? rn : en);
+  const localeTag = isFr ? 'fr-FR' : isRn ? 'fr-BI' : 'en-US';
+
+  const canCreateActivity = can('activities.create') || isAdmin;
+  const canUpdateActivity = can('activities.update') || isAdmin;
+  const canDeleteActivity = can('activities.delete') || isAdmin;
+  const canManageReports = can('activities.report') || isAdmin;
+
+  const [events, setEvents] = useState<EventItem[]>(() =>
+    sortEventsByDate(readCacheStale<EventItem[]>('events_v1') || [])
+  );
   const [typeFilter, setTypeFilter] = useState('all');
   const [viewMode, setViewMode] = useState<'cards' | 'calendar'>('cards');
   const [calCursor, setCalCursor] = useState(() => {
@@ -64,18 +92,25 @@ export function ActivitiesView() {
     return new Date(d.getFullYear(), d.getMonth(), 1);
   });
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [rsvpedIds, setRsvpedIds] = useState<Set<string>>(new Set());
+  const deepLinkOpenedRef = useRef<string | null>(null);
 
-  const [createOpen, setCreateOpen] = useState(false);
+  // Create / Edit form state
+  const [formOpen, setFormOpen] = useState(false);
+  const [editingEvent, setEditingEvent] = useState<EventItem | null>(null);
   const [title, setTitle] = useState('');
   const [type, setType] = useState<EventItem['type']>('event');
-  const [location, setLocation] = useState('Centre Culturel de Bujumbura');
-  const [date, setDate] = useState('2027-01-18');
+  const [location, setLocation] = useState('');
+  const [date, setDate] = useState(() => getTodayIsoDate());
   const [time, setTime] = useState('16:00');
-  const [budgetFbu, setBudgetFbu] = useState('500000');
+  const [budgetFbu, setBudgetFbu] = useState('0');
   const [description, setDescription] = useState('');
   const [coverUrl, setCoverUrl] = useState<string>(BRAND_ASSETS.heroStage);
   const [visibility, setVisibility] = useState<'public' | 'members'>('public');
+  const [status, setStatus] = useState<EventItem['status']>('upcoming');
 
   const [detailEvent, setDetailEvent] = useState<EventItem | null>(null);
   const [attendanceList, setAttendanceList] = useState<AttendanceRecord[]>([]);
@@ -86,95 +121,302 @@ export function ActivitiesView() {
   const [repAttendance, setRepAttendance] = useState('0');
   const [repExpense, setRepExpense] = useState('0');
 
-  const loadEvents = async (force = false) => {
-    if (!force) {
-      const fresh = readCache<EventItem[]>('events_v1', 30 * 60 * 1000);
-      if (fresh) {
-        setEvents(fresh);
-        setLoading(false);
-        return;
+  const persistEventsEverywhere = useCallback((nextList: EventItem[]) => {
+    const sorted = sortEventsByDate(nextList);
+    setEvents(sorted);
+    writeCache('events_v1', sorted);
+    void syncSqliteCollection('events', sorted);
+    // Keep Dashboard caches consistent immediately
+    for (const key of ['dashboard_public', 'dashboard_user', 'dashboard_admin'] as const) {
+      const cached = readCacheStale<Record<string, unknown>>(key);
+      if (cached && typeof cached === 'object') {
+        const visibleEvents = sorted.filter((e) => !e.visibility || e.visibility === 'public');
+        writeCache(key, { ...cached, events: visibleEvents });
       }
     }
-    if (isQuotaExceededRecently()) {
-      setLoading(false);
-      return;
-    }
-    setLoading(true);
-    try {
-      const q = user
-        ? query(collection(db, 'events'), orderBy('date', 'asc'), limit(25))
-        : query(collection(db, 'events'), where('visibility', '==', 'public'), limit(25));
-      const snap = await getDocs(q);
-      markFirestoreHealthy();
-      const list = snap.docs.map((d) => ({
-        id: d.id,
-        ...(d.data() as Omit<EventItem, 'id'>),
-      }));
-      setEvents(list);
-      writeCache('events_v1', list);
+  }, []);
 
-      if (user) {
-        const cachedRsvp = readCache<string[]>(`rsvp_ids_${user.uid}`, 7 * 24 * 60 * 60 * 1000);
-        if (Array.isArray(cachedRsvp)) {
-          setRsvpedIds(new Set(cachedRsvp));
+  const loadEvents = useCallback(
+    async (force = false) => {
+      if (!force) {
+        const fresh = readCache<EventItem[]>('events_v1', 5 * 60 * 1000);
+        if (fresh && fresh.length > 0) {
+          setEvents(sortEventsByDate(fresh));
+          setLoading(false);
+          return;
         }
       }
-    } catch (error) {
-      if (isQuotaExceededError(error)) markQuotaExceeded();
-      else handleFirestoreError(error, OperationType.LIST, 'events');
-    } finally {
-      setLoading(false);
-    }
-  };
+      if (force) setRefreshing(true);
+      else setLoading(true);
+
+      const hydrateFromSqlFallback = async (): Promise<boolean> => {
+        try {
+          const scope = user ? (isAdmin ? 'admin' : 'user') : 'public';
+          const sqlSnap = await pullSqlSnapshotToSqlite(scope);
+          if (sqlSnap && Array.isArray(sqlSnap.events)) {
+            const sorted = sortEventsByDate(sqlSnap.events);
+            setEvents(sorted);
+            writeCache('events_v1', sorted);
+            return true;
+          }
+        } catch {
+          // ignore Cloud SQL error
+        }
+        try {
+          const sq = await readSqliteCollection<EventItem>('events');
+          if (sq.length > 0) {
+            const sorted = sortEventsByDate(sq);
+            setEvents(sorted);
+            writeCache('events_v1', sorted);
+            return true;
+          }
+        } catch {
+          // ignore SQLite error
+        }
+        return false;
+      };
+
+      try {
+        if (user) {
+          const cachedRsvp = readCache<string[]>(`rsvp_ids_${user.uid}`, 7 * 24 * 60 * 60 * 1000);
+          if (Array.isArray(cachedRsvp)) {
+            setRsvpedIds(new Set(cachedRsvp));
+          }
+        }
+
+        if (isQuotaExceededRecently() || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+          await hydrateFromSqlFallback();
+          return;
+        }
+
+        const q = user
+          ? query(collection(db, 'events'), orderBy('date', 'asc'), limit(40))
+          : query(collection(db, 'events'), where('visibility', '==', 'public'), limit(40));
+        const snap = await getDocs(q);
+        markFirestoreHealthy();
+        const list = sortEventsByDate(
+          snap.docs.map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<EventItem, 'id'>),
+          }))
+        );
+        setEvents(list);
+        writeCache('events_v1', list);
+        void syncSqliteCollection('events', list);
+      } catch (error) {
+        if (isQuotaExceededError(error)) {
+          markQuotaExceeded();
+          await hydrateFromSqlFallback();
+        } else if (isFirestoreOfflineError(error)) {
+          await hydrateFromSqlFallback();
+        } else {
+          const ok = await hydrateFromSqlFallback();
+          if (!ok) {
+            handleFirestoreError(error, OperationType.LIST, 'events');
+          }
+        }
+      } finally {
+        setLoading(false);
+        if (force) setRefreshing(false);
+      }
+    },
+    [isAdmin, user]
+  );
 
   useEffect(() => {
     void loadEvents();
-  }, [user]);
+  }, [loadEvents]);
 
-  // Auto-open event modal when scanned from a QR code direct link
+  const openDetails = useCallback(
+    async (ev: EventItem) => {
+      setDetailEvent(ev);
+      setConfirmDeleteId(null);
+      setAttendanceList([]);
+      setReports([]);
+      if (!user) return;
+      try {
+        const repSnap = await getDocs(query(collection(db, 'events', ev.id, 'reports'), limit(10)));
+        setReports(
+          repSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<EventReport, 'id'>) }))
+        );
+      } catch {
+        // ignore
+      }
+      if (canManageReports) {
+        try {
+          const snap = await getDocs(query(collection(db, 'events', ev.id, 'attendance'), limit(60)));
+          setAttendanceList(
+            snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<AttendanceRecord, 'id'>) }))
+          );
+        } catch {
+          // ignore
+        }
+      }
+    },
+    [canManageReports, user]
+  );
+
+  // Auto-open event modal once when opened from a QR code or Dashboard direct link (?event=<id>)
   useEffect(() => {
     if (events.length === 0) return;
     const params = new URLSearchParams(window.location.search);
     const targetEventId = params.get('event');
-    if (!targetEventId) return;
+    if (!targetEventId || deepLinkOpenedRef.current === targetEventId) return;
     const found = events.find((ev) => ev.id === targetEventId);
-    if (found) void openDetails(found);
-  }, [events]);
+    if (found) {
+      deepLinkOpenedRef.current = targetEventId;
+      void openDetails(found);
+      // Clear param so closing modal doesn't re-open it
+      params.delete('event');
+      const nextUrl = `${window.location.pathname}${params.toString() ? `?${params.toString()}` : ''}`;
+      window.history.replaceState({}, '', nextUrl);
+    }
+  }, [events, openDetails]);
 
-  const handleCreate = async (e: React.FormEvent) => {
+  const openCreateModal = () => {
+    setEditingEvent(null);
+    setTitle('');
+    setType('event');
+    setLocation('');
+    setDate(getTodayIsoDate());
+    setTime('16:00');
+    setBudgetFbu('0');
+    setDescription('');
+    setCoverUrl(BRAND_ASSETS.heroStage);
+    setVisibility('public');
+    setStatus('upcoming');
+    setFormOpen(true);
+  };
+
+  const openEditModal = (ev: EventItem) => {
+    setEditingEvent(ev);
+    setTitle(ev.title || '');
+    setType(ev.type || 'event');
+    setLocation(ev.location || '');
+    setDate(ev.date || getTodayIsoDate());
+    setTime(ev.time || '16:00');
+    setBudgetFbu(String(ev.budgetFbu ?? 0));
+    setDescription(ev.description || '');
+    setCoverUrl(ev.coverUrl || BRAND_ASSETS.heroStage);
+    setVisibility(ev.visibility || 'public');
+    setStatus(ev.status || 'upcoming');
+    setFormOpen(true);
+  };
+
+  const handleSaveEvent = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!user || !canCreateActivity) return;
+    if (!user) return;
+    if (editingEvent ? !(canUpdateActivity || editingEvent.createdBy === user.uid) : !canCreateActivity) {
+      return;
+    }
+    const cleanTitle = title.trim().slice(0, 140);
+    const cleanLocation = location.trim().slice(0, 140);
+    const cleanDescription = description.trim().slice(0, 1500);
+    const cleanBudget = Math.max(0, Number(budgetFbu) || 0);
+    if (!cleanTitle || !cleanLocation) return;
+
+    setSaving(true);
     try {
-      await addDoc(collection(db, 'events'), {
-        title: title.trim().slice(0, 140),
-        type,
-        description: description.trim().slice(0, 1500),
-        location: location.trim().slice(0, 140),
-        date,
-        time,
-        coverUrl,
-        organizerName: profile?.displayName || user.displayName || 'Admin',
-        budgetFbu: Math.max(0, Number(budgetFbu) || 0),
-        attendeesCount: 0,
-        status: 'upcoming',
-        visibility,
-        createdBy: user.uid,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-      setCreateOpen(false);
-      setTitle('');
-      setDescription('');
-      toast('Event created successfully', 'success');
-      await loadEvents();
+      if (editingEvent) {
+        const patch = {
+          title: cleanTitle,
+          type,
+          description: cleanDescription,
+          location: cleanLocation,
+          date,
+          time,
+          coverUrl,
+          budgetFbu: cleanBudget,
+          status,
+          visibility,
+        };
+        await updateDoc(doc(db, 'events', editingEvent.id), {
+          ...patch,
+          updatedAt: serverTimestamp(),
+        });
+        const updated: EventItem = {
+          ...editingEvent,
+          ...patch,
+        };
+        persistEventsEverywhere(events.map((item) => (item.id === editingEvent.id ? updated : item)));
+        void upsertSqlRecord('events', editingEvent.id, updated as unknown as Record<string, unknown>);
+        window.dispatchEvent(new CustomEvent(EVENT_UPDATED_EVENT, { detail: { event: updated } }));
+        if (detailEvent?.id === editingEvent.id) {
+          setDetailEvent(updated);
+        }
+        setFormOpen(false);
+        setEditingEvent(null);
+        toast(
+          pick('Event updated successfully', 'Événement mis à jour', 'Igikorwa cahinduwe'),
+          'success'
+        );
+      } else {
+        const payload = {
+          title: cleanTitle,
+          type,
+          description: cleanDescription,
+          location: cleanLocation,
+          date,
+          time,
+          coverUrl,
+          organizerName: profile?.displayName || user.displayName || 'Admin',
+          budgetFbu: cleanBudget,
+          attendeesCount: 0,
+          status,
+          visibility,
+          createdBy: user.uid,
+        };
+        const ref = await addDoc(collection(db, 'events'), {
+          ...payload,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        const created: EventItem = {
+          id: ref.id,
+          ...payload,
+        };
+        persistEventsEverywhere([...events, created]);
+        void upsertSqlRecord('events', ref.id, created as unknown as Record<string, unknown>);
+        window.dispatchEvent(new CustomEvent(EVENT_UPDATED_EVENT, { detail: { event: created } }));
+        setFormOpen(false);
+        toast(
+          pick('Event created successfully', 'Événement créé avec succès', 'Igikorwa cashizweko'),
+          'success'
+        );
+      }
     } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, 'events');
+      if (isQuotaExceededError(error)) {
+        markQuotaExceeded();
+        toast(
+          pick(
+            'Database quota reached — please try again shortly.',
+            'Quota atteint — réessayez dans un instant.',
+            'Quota yaheze — subira mukanya.'
+          ),
+          'error'
+        );
+      } else {
+        handleFirestoreError(
+          error,
+          editingEvent ? OperationType.UPDATE : OperationType.CREATE,
+          editingEvent ? `events/${editingEvent.id}` : 'events'
+        );
+      }
+    } finally {
+      setSaving(false);
     }
   };
 
   const handleRsvp = async (ev: EventItem, method: 'rsvp' | 'qr' = 'rsvp') => {
     if (!user) {
-      toast('Please sign in to register or check in', 'info');
+      toast(
+        pick(
+          'Please sign in to register or check in',
+          'Connectez-vous pour vous inscrire ou confirmer votre présence',
+          'Injira kugira wiyandikishe canke wemeze ko uhari'
+        ),
+        'info'
+      );
       return;
     }
     const already = rsvpedIds.has(ev.id);
@@ -194,14 +436,19 @@ export function ActivitiesView() {
           writeCache(`rsvp_ids_${user.uid}`, Array.from(n));
           return n;
         });
-        setEvents((prev) =>
-          prev.map((item) =>
-            item.id === ev.id
-              ? { ...item, attendeesCount: Math.max(0, (item.attendeesCount || 0) - 1) }
-              : item
-          )
+        const nextList = events.map((item) =>
+          item.id === ev.id
+            ? { ...item, attendeesCount: Math.max(0, (item.attendeesCount || 0) - 1) }
+            : item
         );
-        toast('Registration cancelled', 'info');
+        persistEventsEverywhere(nextList);
+        if (detailEvent?.id === ev.id) {
+          setDetailEvent({
+            ...detailEvent,
+            attendeesCount: Math.max(0, (detailEvent.attendeesCount || 0) - 1),
+          });
+        }
+        toast(pick('Registration cancelled', 'Inscription annulée', 'Kwiyandikisha kwahagaritswe'), 'info');
       } else {
         batch.set(attRef, {
           userUid: user.uid,
@@ -222,15 +469,23 @@ export function ActivitiesView() {
           return n;
         });
         if (!already) {
-          setEvents((prev) =>
-            prev.map((item) =>
-              item.id === ev.id
-                ? { ...item, attendeesCount: (item.attendeesCount || 0) + 1 }
-                : item
-            )
+          const nextList = events.map((item) =>
+            item.id === ev.id ? { ...item, attendeesCount: (item.attendeesCount || 0) + 1 } : item
           );
+          persistEventsEverywhere(nextList);
+          if (detailEvent?.id === ev.id) {
+            setDetailEvent({
+              ...detailEvent,
+              attendeesCount: (detailEvent.attendeesCount || 0) + 1,
+            });
+          }
         }
-        toast(method === 'qr' ? 'Checked in as present!' : 'Registered for event', 'success');
+        toast(
+          method === 'qr'
+            ? pick('Checked in as present!', 'Présence confirmée !', 'Vyemewe ko uhari!')
+            : pick('Registered for event', 'Inscrit à l’événement', 'Wariyandikishije!'),
+          'success'
+        );
       }
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, `events/${ev.id}/attendance/${user.uid}`);
@@ -250,7 +505,10 @@ export function ActivitiesView() {
         updatedAt: serverTimestamp(),
       });
       setAbsenceNote('');
-      toast('Absence justification recorded', 'success');
+      toast(
+        pick('Absence justification recorded', 'Justificatif enregistré', 'Insiguro yabitswe'),
+        'success'
+      );
       await openDetails(detailEvent);
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, `events/${detailEvent.id}/attendance/${user.uid}`);
@@ -272,64 +530,39 @@ export function ActivitiesView() {
       });
       setRepSummary('');
       setRepHighlights('');
-      toast('Outcome report saved', 'success');
+      toast(pick('Outcome report saved', 'Rapport enregistré', 'Icegeranyo cabitswe'), 'success');
       await openDetails(detailEvent);
     } catch (error) {
       handleFirestoreError(error, OperationType.CREATE, `events/${detailEvent.id}/reports`);
     }
   };
 
-  const openDetails = async (ev: EventItem) => {
-    setDetailEvent(ev);
-    setAttendanceList([]);
-    setReports([]);
-    if (!user) return;
-    try {
-      const repSnap = await getDocs(
-        query(collection(db, 'events', ev.id, 'reports'), limit(10))
-      );
-      setReports(
-        repSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<EventReport, 'id'>) }))
-      );
-    } catch {
-      // ignore
-    }
-    if (canManageReports) {
-      try {
-        const snap = await getDocs(
-          query(collection(db, 'events', ev.id, 'attendance'), limit(60))
-        );
-        setAttendanceList(
-          snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<AttendanceRecord, 'id'>) }))
-        );
-      } catch {
-        // ignore
-      }
-    }
-  };
-
   const handleDelete = async (id: string) => {
     try {
       await deleteDoc(doc(db, 'events', id));
-      void notifyLocalRecordDeleted('events', id);
-      setDetailEvent(null);
-      toast('Event deleted', 'info');
-      await loadEvents();
+      await notifyLocalRecordDeleted('events', id);
+      window.dispatchEvent(new CustomEvent(EVENT_UPDATED_EVENT, { detail: { deletedId: id } }));
+      const remaining = events.filter((item) => item.id !== id);
+      setEvents(remaining);
+      writeCache('events_v1', remaining);
+      setConfirmDeleteId(null);
+      if (detailEvent?.id === id) setDetailEvent(null);
+      toast(pick('Event deleted', 'Événement supprimé', 'Igikorwa casibwe'), 'info');
     } catch (error) {
       handleFirestoreError(error, OperationType.DELETE, `events/${id}`);
     }
   };
 
-  const filtered =
-    typeFilter === 'all' ? events : events.filter((e) => e.type === typeFilter);
+  const filtered = typeFilter === 'all' ? events : events.filter((e) => e.type === typeFilter);
 
   // Calendar Grid Calculations
   const year = calCursor.getFullYear();
   const month = calCursor.getMonth();
   const firstDayOffset = new Date(year, month, 1).getDay();
   const daysInMonth = new Date(year, month + 1, 0).getDate();
-  const monthLabel = calCursor.toLocaleDateString(undefined, { month: 'long', year: 'numeric' });
+  const monthLabel = calCursor.toLocaleDateString(localeTag, { month: 'long', year: 'numeric' });
   const pad = (n: number) => String(n).padStart(2, '0');
+  const weekdays = getWeekdayLabels(language);
 
   return (
     <div className="space-y-6">
@@ -340,13 +573,15 @@ export function ActivitiesView() {
             {t('activities.subtitle')}
           </p>
         </div>
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
           <div className="flex items-center gap-1 p-1 rounded-lg bg-white dark:bg-[#121314] border border-neutral-200 dark:border-[#222427]">
             <button
               type="button"
               onClick={() => setViewMode('cards')}
               className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium ${
-                viewMode === 'cards' ? 'bg-neutral-900 dark:bg-white text-white dark:text-neutral-900' : 'text-neutral-500'
+                viewMode === 'cards'
+                  ? 'bg-neutral-900 dark:bg-white text-white dark:text-neutral-900'
+                  : 'text-neutral-500'
               }`}
             >
               <List className="w-3.5 h-3.5" /> {t('activities.listView')}
@@ -355,16 +590,27 @@ export function ActivitiesView() {
               type="button"
               onClick={() => setViewMode('calendar')}
               className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium ${
-                viewMode === 'calendar' ? 'bg-neutral-900 dark:bg-white text-white dark:text-neutral-900' : 'text-neutral-500'
+                viewMode === 'calendar'
+                  ? 'bg-neutral-900 dark:bg-white text-white dark:text-neutral-900'
+                  : 'text-neutral-500'
               }`}
             >
               <CalendarDays className="w-3.5 h-3.5" /> {t('activities.calendarView')}
             </button>
           </div>
+          <button
+            type="button"
+            onClick={() => void loadEvents(true)}
+            disabled={refreshing}
+            title={pick('Refresh events', 'Actualiser les événements', 'Subira urabe')}
+            className="inline-flex items-center justify-center p-2.5 rounded-lg border border-neutral-200 dark:border-[#222427] bg-white dark:bg-[#121314] text-neutral-600 dark:text-neutral-300 hover:bg-neutral-50 dark:hover:bg-[#191B1E] disabled:opacity-50"
+          >
+            <RefreshCw className={`w-4 h-4 ${refreshing ? 'animate-spin' : ''}`} />
+          </button>
           {canCreateActivity && (
             <button
               type="button"
-              onClick={() => setCreateOpen(true)}
+              onClick={openCreateModal}
               className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg text-sm font-medium bg-[#C92335] hover:bg-[#B51F2C] text-white whitespace-nowrap"
             >
               <Plus className="w-4 h-4" />
@@ -375,18 +621,18 @@ export function ActivitiesView() {
       </div>
 
       <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
-        {['all', 'festival', 'event', 'workshop', 'rehearsal', 'meeting'].map((tp) => (
+        {(['all', 'festival', 'event', 'workshop', 'rehearsal', 'meeting'] as const).map((tp) => (
           <button
             key={tp}
             type="button"
             onClick={() => setTypeFilter(tp)}
-            className={`px-3.5 py-2 rounded-lg text-xs font-medium capitalize whitespace-nowrap shrink-0 transition-colors ${
+            className={`px-3.5 py-2 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
               typeFilter === tp
                 ? 'bg-neutral-900 dark:bg-white text-white dark:text-neutral-900'
                 : 'bg-white dark:bg-[#121314] border border-neutral-200 dark:border-[#222427] text-neutral-600 dark:text-neutral-300'
             }`}
           >
-            {tp}
+            {tp === 'all' ? pick('All', 'Tout', 'Vyose') : getEventTypeLabel(tp, language)}
           </button>
         ))}
       </div>
@@ -413,7 +659,9 @@ export function ActivitiesView() {
             </div>
           </div>
           <div className="grid grid-cols-7 gap-1 text-center text-[11px] font-medium text-neutral-500 pb-1">
-            {['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].map((d) => <span key={d}>{d}</span>)}
+            {weekdays.map((d) => (
+              <span key={d}>{d}</span>
+            ))}
           </div>
           <div className="grid grid-cols-7 gap-1.5">
             {Array.from({ length: firstDayOffset }).map((_, i) => (
@@ -462,35 +710,66 @@ export function ActivitiesView() {
         <div className="grid md:grid-cols-2 lg:grid-cols-3 gap-5">
           {filtered.map((ev) => {
             const joined = rsvpedIds.has(ev.id);
+            const canEditThis = Boolean(user && (canUpdateActivity || ev.createdBy === user.uid));
             return (
               <article
                 key={ev.id}
                 className="bg-white dark:bg-[#121314] border border-neutral-200 dark:border-[#222427] rounded-xl overflow-hidden flex flex-col"
               >
-                <div className="aspect-[16/10] bg-neutral-900 overflow-hidden">
+                <div className="relative aspect-[16/10] bg-neutral-900 overflow-hidden">
                   <MediaImage
                     src={ev.coverUrl || BRAND_ASSETS.heroStage}
                     alt={ev.title}
                     className="w-full h-full object-cover"
                     onClick={() => openLightbox(ev.coverUrl || BRAND_ASSETS.heroStage, ev.title)}
                   />
+                  {(canEditThis || canDeleteActivity) && (
+                    <div className="absolute top-2.5 right-2.5 flex items-center gap-1.5">
+                      {canEditThis && (
+                        <button
+                          type="button"
+                          onClick={() => openEditModal(ev)}
+                          title={pick('Edit event', 'Modifier', 'Hindura')}
+                          className="p-1.5 rounded-lg bg-black/70 hover:bg-black/90 text-white backdrop-blur-xs transition-colors"
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                      {canDeleteActivity && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setConfirmDeleteId(ev.id);
+                            void openDetails(ev);
+                          }}
+                          title={pick('Delete event', 'Supprimer', 'Siba')}
+                          className="p-1.5 rounded-lg bg-black/70 hover:bg-[#C92335] text-white backdrop-blur-xs transition-colors"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </div>
                 <div className="p-5 flex-1 flex flex-col">
                   <p className="text-xs text-neutral-500 dark:text-neutral-400">
-                    <span className="capitalize font-medium text-[#C92335] dark:text-[#E54B5C]">
-                      {ev.type}
+                    <span className="font-medium text-[#C92335] dark:text-[#E54B5C]">
+                      {getEventTypeLabel(ev.type, language)}
                     </span>{' '}
-                    · {ev.date} · {ev.time || 'TBA'}
+                    · {formatEventDate(ev.date, language)} ·{' '}
+                    {ev.time || pick('Time TBA', 'Heure à confirmer', 'Isaha ntiramenyekana')}
                   </p>
                   <h3 className="font-display text-lg font-semibold mt-1 line-clamp-2">{ev.title}</h3>
                   <p className="text-xs text-neutral-500 flex items-center gap-1.5 mt-2">
                     <MapPin className="w-3.5 h-3.5 shrink-0" />
                     <span className="truncate">{ev.location}</span>
                   </p>
-                  <p className="text-xs text-neutral-600 dark:text-neutral-400 line-clamp-2 mt-2 mb-4 flex-1">
-                    {ev.description}
-                  </p>
-                  <div className="pt-3 border-t border-neutral-200 dark:border-[#222427] flex items-center justify-between gap-2">
+                  {ev.description && (
+                    <p className="text-xs text-neutral-600 dark:text-neutral-400 line-clamp-2 mt-2 mb-4 flex-1">
+                      {ev.description}
+                    </p>
+                  )}
+                  <div className="mt-auto pt-3 border-t border-neutral-200 dark:border-[#222427] flex items-center justify-between gap-2">
                     <span className="text-xs text-neutral-500 flex items-center gap-1 font-mono tabular-nums">
                       <Users className="w-3.5 h-3.5" />
                       {ev.attendeesCount}
@@ -521,11 +800,14 @@ export function ActivitiesView() {
         </div>
       )}
 
-      {/* Event Details + QR + Absence Note + Post-Event Report */}
+      {/* Event Details + QR + Edit/Delete + Absence Note + Post-Event Report */}
       <Modal
         open={Boolean(detailEvent)}
-        onClose={() => setDetailEvent(null)}
-        title={detailEvent?.title || 'Event Details'}
+        onClose={() => {
+          setDetailEvent(null);
+          setConfirmDeleteId(null);
+        }}
+        title={detailEvent?.title || pick('Event Details', 'Détails de l’événement', 'Amakuru y’igikorwa')}
         maxWidthClass="max-w-xl"
       >
         {detailEvent && (
@@ -536,7 +818,15 @@ export function ActivitiesView() {
               className="w-full aspect-[16/9] object-cover rounded-lg"
             />
             <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-neutral-500">
-              <span className="inline-flex items-center gap-1"><CalendarDays className="w-3.5 h-3.5" />{detailEvent.date} {detailEvent.time}</span>
+              <span className="font-medium text-[#C92335] dark:text-[#E54B5C]">
+                {getEventTypeLabel(detailEvent.type, language)} ·{' '}
+                {getEventStatusLabel(detailEvent.status, language)}
+              </span>
+              <span className="inline-flex items-center gap-1">
+                <CalendarDays className="w-3.5 h-3.5" />
+                {formatEventDate(detailEvent.date, language)}{' '}
+                {detailEvent.time || pick('Time TBA', 'Heure à confirmer', 'Isaha ntiramenyekana')}
+              </span>
               <a
                 href={buildGoogleMapsUrl(detailEvent.location)}
                 target="_blank"
@@ -547,18 +837,29 @@ export function ActivitiesView() {
                 {detailEvent.location}
                 <ExternalLink className="w-3 h-3" />
               </a>
-              <span className="font-mono tabular-nums">Budget: {formatFbu(detailEvent.budgetFbu)}</span>
+              <span className="font-mono tabular-nums">
+                {pick('Budget', 'Budget', 'Amafaranga')}: {formatFbu(detailEvent.budgetFbu)}
+              </span>
             </div>
-            <p className="text-sm text-neutral-700 dark:text-neutral-300 leading-relaxed">{detailEvent.description}</p>
+            {detailEvent.description && (
+              <p className="text-sm text-neutral-700 dark:text-neutral-300 leading-relaxed">
+                {detailEvent.description}
+              </p>
+            )}
 
             <div className="p-4 rounded-xl bg-neutral-100 dark:bg-[#181A1D] space-y-3">
               <div className="flex flex-col sm:flex-row items-center gap-4 justify-between">
                 <div className="space-y-1 text-center sm:text-left min-w-0">
                   <p className="text-sm font-semibold flex items-center justify-center sm:justify-start gap-1.5">
-                    <QrCode className="w-4 h-4 text-[#168447]" /> QR Attendance & Direct Link
+                    <QrCode className="w-4 h-4 text-[#168447]" />{' '}
+                    {pick('QR Attendance & Direct Link', 'Présence QR & lien direct', 'QR yo kwitaba n’ihuza')}
                   </p>
                   <p className="text-xs text-neutral-500">
-                    Scan to open this event directly and mark yourself present.
+                    {pick(
+                      'Scan to open this event directly and mark yourself present.',
+                      'Scannez pour ouvrir cet événement et confirmer votre présence.',
+                      'Sikana kugira wugurure iki gikorwa wemeze ko uhari.'
+                    )}
                   </p>
                   <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 pt-1.5">
                     <button
@@ -593,22 +894,27 @@ export function ActivitiesView() {
                   onClick={async () => {
                     try {
                       await navigator.clipboard.writeText(buildEventDirectUrl(detailEvent.id));
-                      toast('Direct event link copied', 'success');
+                      toast(pick('Direct event link copied', 'Lien copié', 'Ihuza ryakopwe'), 'success');
                     } catch {
-                      toast('Could not copy link', 'error');
+                      toast(pick('Could not copy link', 'Impossible de copier', 'Ntivyashobotse'), 'error');
                     }
                   }}
                   className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-neutral-900 dark:bg-white text-white dark:text-neutral-900 text-[11px] font-medium shrink-0"
                 >
                   <Copy className="w-3 h-3" />
-                  Copy
+                  {pick('Copy', 'Copier', 'Kopa')}
                 </button>
               </div>
             </div>
 
             {user && (
-              <form onSubmit={(e) => void handleSubmitAbsence(e)} className="pt-3 border-t border-neutral-200 dark:border-neutral-800 space-y-2.5">
-                <h4 className="text-xs font-semibold text-neutral-500">{t('activities.absenceTitle')}</h4>
+              <form
+                onSubmit={(e) => void handleSubmitAbsence(e)}
+                className="pt-3 border-t border-neutral-200 dark:border-neutral-800 space-y-2.5"
+              >
+                <h4 className="text-xs font-semibold text-neutral-500">
+                  {t('activities.absenceTitle')}
+                </h4>
                 <div className="flex gap-2">
                   <input
                     type="text"
@@ -619,7 +925,10 @@ export function ActivitiesView() {
                     placeholder={t('activities.absencePlaceholder')}
                     className="flex-1 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-[#191B1E] px-3 py-2 text-xs"
                   />
-                  <button type="submit" className="px-3.5 py-2 rounded-lg bg-neutral-900 dark:bg-white text-white dark:text-neutral-900 text-xs font-medium whitespace-nowrap">
+                  <button
+                    type="submit"
+                    className="px-3.5 py-2 rounded-lg bg-neutral-900 dark:bg-white text-white dark:text-neutral-900 text-xs font-medium whitespace-nowrap"
+                  >
                     {t('activities.submitAbsence')}
                   </button>
                 </div>
@@ -628,7 +937,10 @@ export function ActivitiesView() {
 
             {canManageReports && attendanceList.length > 0 && (
               <div className="pt-3 border-t border-neutral-200 dark:border-neutral-800">
-                <h4 className="text-xs font-semibold text-neutral-500 mb-2">Attendance Sheet ({attendanceList.length})</h4>
+                <h4 className="text-xs font-semibold text-neutral-500 mb-2">
+                  {pick('Attendance Sheet', 'Liste des présences', 'Urutonde rw’abaje')} (
+                  {attendanceList.length})
+                </h4>
                 <div className="divide-y divide-neutral-200 dark:divide-neutral-800 text-xs">
                   {attendanceList.map((a) => (
                     <div key={a.id} className="py-2 flex items-start justify-between gap-2">
@@ -636,7 +948,13 @@ export function ActivitiesView() {
                         <span className="font-medium">{a.memberName}</span>
                         {a.note && <p className="text-neutral-500 mt-0.5">{a.note}</p>}
                       </div>
-                      <span className={`capitalize shrink-0 font-medium ${a.status === 'excused' ? 'text-amber-500' : 'text-[#168447] dark:text-[#44B878]'}`}>
+                      <span
+                        className={`capitalize shrink-0 font-medium ${
+                          a.status === 'excused'
+                            ? 'text-amber-500'
+                            : 'text-[#168447] dark:text-[#44B878]'
+                        }`}
+                      >
                         {a.status} · {a.method}
                       </span>
                     </div>
@@ -651,9 +969,14 @@ export function ActivitiesView() {
                 <FileBarChart2 className="w-4 h-4" /> {t('activities.reportTitle')}
               </h4>
               {reports.map((r) => (
-                <div key={r.id} className="p-3.5 rounded-lg bg-neutral-50 dark:bg-[#181A1D] space-y-1.5 text-xs">
+                <div
+                  key={r.id}
+                  className="p-3.5 rounded-lg bg-neutral-50 dark:bg-[#181A1D] space-y-1.5 text-xs"
+                >
                   <p className="font-mono text-neutral-500 tabular-nums">
-                    Attendance: {r.actualAttendance} · Expense: {formatFbu(r.actualExpenseFbu)} · By {r.authorName}
+                    {pick('Attendance', 'Présence', 'Abaje')}: {r.actualAttendance} ·{' '}
+                    {pick('Expense', 'Dépense', 'Ayasohotse')}: {formatFbu(r.actualExpenseFbu)} ·{' '}
+                    {r.authorName}
                   </p>
                   <p className="text-neutral-800 dark:text-neutral-200 text-sm">{r.summary}</p>
                   {r.highlights && <p className="text-neutral-500">{r.highlights}</p>}
@@ -672,66 +995,234 @@ export function ActivitiesView() {
                     className="w-full rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-[#191B1E] p-2.5 text-xs"
                   />
                   <div className="grid grid-cols-2 gap-2">
-                    <input type="number" min={0} value={repAttendance} onChange={(e) => setRepAttendance(e.target.value)} placeholder={t('activities.actualAttendance')} className="rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-[#191B1E] px-2.5 py-2 text-xs font-mono" />
-                    <input type="number" min={0} value={repExpense} onChange={(e) => setRepExpense(e.target.value)} placeholder={t('activities.actualExpense')} className="rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-[#191B1E] px-2.5 py-2 text-xs font-mono" />
+                    <input
+                      type="number"
+                      min={0}
+                      value={repAttendance}
+                      onChange={(e) => setRepAttendance(e.target.value)}
+                      placeholder={t('activities.actualAttendance')}
+                      className="rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-[#191B1E] px-2.5 py-2 text-xs font-mono"
+                    />
+                    <input
+                      type="number"
+                      min={0}
+                      value={repExpense}
+                      onChange={(e) => setRepExpense(e.target.value)}
+                      placeholder={t('activities.actualExpense')}
+                      className="rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-[#191B1E] px-2.5 py-2 text-xs font-mono"
+                    />
                   </div>
-                  <input type="text" value={repHighlights} onChange={(e) => setRepHighlights(e.target.value)} placeholder={t('activities.highlights')} className="w-full rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-[#191B1E] px-2.5 py-2 text-xs" />
-                  <button type="submit" className="px-3.5 py-2 rounded-lg bg-[#168447] text-white text-xs font-medium">
+                  <input
+                    type="text"
+                    value={repHighlights}
+                    onChange={(e) => setRepHighlights(e.target.value)}
+                    placeholder={t('activities.highlights')}
+                    className="w-full rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-[#191B1E] px-2.5 py-2 text-xs"
+                  />
+                  <button
+                    type="submit"
+                    className="px-3.5 py-2 rounded-lg bg-[#168447] text-white text-xs font-medium"
+                  >
                     {t('activities.addReport')}
                   </button>
                 </form>
               )}
             </div>
 
-            {canDeleteActivity && (
-              <div className="flex justify-end pt-2">
-                <button type="button" onClick={() => void handleDelete(detailEvent.id)} className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-[#C92335] hover:bg-[#C92335]/10 rounded-lg">
-                  <Trash2 className="w-4 h-4" /> {t('common.delete')}
-                </button>
+            {(canUpdateActivity || canDeleteActivity || (user && detailEvent.createdBy === user.uid)) && (
+              <div className="flex flex-wrap items-center justify-end gap-2 pt-3 border-t border-neutral-200 dark:border-neutral-800">
+                {(canUpdateActivity || (user && detailEvent.createdBy === user.uid)) && (
+                  <button
+                    type="button"
+                    onClick={() => openEditModal(detailEvent)}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium border border-neutral-300 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-800 rounded-lg"
+                  >
+                    <Pencil className="w-3.5 h-3.5" />
+                    {pick('Edit', 'Modifier', 'Hindura')}
+                  </button>
+                )}
+                {canDeleteActivity &&
+                  (confirmDeleteId === detailEvent.id ? (
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs text-[#C92335] font-medium">
+                        {pick('Confirm?', 'Confirmer ?', 'Kwemeza?')}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteId(null)}
+                        className="px-2.5 py-1.5 text-xs rounded-lg border border-neutral-300 dark:border-neutral-700"
+                      >
+                        {t('common.cancel')}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleDelete(detailEvent.id)}
+                        className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-[#C92335] text-white"
+                      >
+                        {t('common.delete')}
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteId(detailEvent.id)}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-[#C92335] hover:bg-[#C92335]/10 rounded-lg"
+                    >
+                      <Trash2 className="w-4 h-4" /> {t('common.delete')}
+                    </button>
+                  ))}
               </div>
             )}
           </div>
         )}
       </Modal>
 
-      <Modal open={createOpen} onClose={() => setCreateOpen(false)} title={t('activities.createEvent')} maxWidthClass="max-w-lg">
-        <form onSubmit={(e) => void handleCreate(e)} className="space-y-4">
-          <input type="text" required value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Event or meeting title" className="w-full rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-[#191B1E] px-3 py-2.5 text-sm" />
-          <div className="grid grid-cols-2 gap-3">
-            <select value={type} onChange={(e) => setType(e.target.value as EventItem['type'])} className="rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-[#191B1E] px-3 py-2 text-sm">
-              <option value="event">Event</option>
-              <option value="festival">Festival</option>
-              <option value="workshop">Workshop</option>
-              <option value="rehearsal">Rehearsal</option>
-              <option value="meeting">Meeting</option>
+      {/* Create / Edit Event Modal */}
+      <Modal
+        open={formOpen}
+        onClose={() => {
+          setFormOpen(false);
+          setEditingEvent(null);
+        }}
+        title={
+          editingEvent
+            ? pick('Edit Event', 'Modifier l’événement', 'Hindura igikorwa')
+            : t('activities.createEvent')
+        }
+        maxWidthClass="max-w-lg"
+      >
+        <form onSubmit={(e) => void handleSaveEvent(e)} className="space-y-4">
+          <input
+            type="text"
+            required
+            maxLength={140}
+            value={title}
+            onChange={(e) => setTitle(e.target.value)}
+            placeholder={pick(
+              'Event or meeting title',
+              'Titre de l’événement ou de la réunion',
+              'Izina ry’igikorwa canke inama'
+            )}
+            className="w-full rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-[#191B1E] px-3 py-2.5 text-sm"
+          />
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+            <select
+              value={type}
+              onChange={(e) => setType(e.target.value as EventItem['type'])}
+              className="rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-[#191B1E] px-3 py-2 text-sm"
+            >
+              {(['event', 'festival', 'workshop', 'rehearsal', 'meeting'] as const).map((tp) => (
+                <option key={tp} value={tp}>
+                  {getEventTypeLabel(tp, language)}
+                </option>
+              ))}
             </select>
-            <select value={visibility} onChange={(e) => setVisibility(e.target.value as 'public' | 'members')} className="rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-[#191B1E] px-3 py-2 text-sm">
+            <select
+              value={visibility}
+              onChange={(e) => setVisibility(e.target.value as 'public' | 'members')}
+              className="rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-[#191B1E] px-3 py-2 text-sm"
+            >
               <option value="public">{t('common.public')}</option>
               <option value="members">{t('common.membersOnly')}</option>
             </select>
+            <select
+              value={status}
+              onChange={(e) => setStatus(e.target.value as EventItem['status'])}
+              className="col-span-2 sm:col-span-1 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-[#191B1E] px-3 py-2 text-sm"
+            >
+              {(['upcoming', 'ongoing', 'completed', 'cancelled'] as const).map((st) => (
+                <option key={st} value={st}>
+                  {getEventStatusLabel(st, language)}
+                </option>
+              ))}
+            </select>
           </div>
           <div className="grid grid-cols-2 gap-3">
-            <input type="date" required value={date} onChange={(e) => setDate(e.target.value)} className="rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-[#191B1E] px-3 py-2 text-sm" />
-            <input type="time" value={time} onChange={(e) => setTime(e.target.value)} className="rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-[#191B1E] px-3 py-2 text-sm" />
+            <input
+              type="date"
+              required
+              value={date}
+              onChange={(e) => setDate(e.target.value)}
+              className="rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-[#191B1E] px-3 py-2 text-sm"
+            />
+            <input
+              type="time"
+              value={time}
+              onChange={(e) => setTime(e.target.value)}
+              className="rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-[#191B1E] px-3 py-2 text-sm"
+            />
           </div>
           <div className="grid grid-cols-2 gap-3">
-            <input type="text" required value={location} onChange={(e) => setLocation(e.target.value)} placeholder="Location" className="rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-[#191B1E] px-3 py-2 text-sm" />
-            <input type="number" min={0} value={budgetFbu} onChange={(e) => setBudgetFbu(e.target.value)} placeholder="Budget (FBu)" className="rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-[#191B1E] px-3 py-2 text-sm font-mono" />
+            <input
+              type="text"
+              required
+              maxLength={140}
+              value={location}
+              onChange={(e) => setLocation(e.target.value)}
+              placeholder={pick(
+                'Location (e.g. Ngozi, Burundi)',
+                'Lieu (ex. Ngozi, Burundi)',
+                'Ikibanza (nka Ngozi, Burundi)'
+              )}
+              className="rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-[#191B1E] px-3 py-2 text-sm"
+            />
+            <input
+              type="number"
+              min={0}
+              value={budgetFbu}
+              onChange={(e) => setBudgetFbu(e.target.value)}
+              placeholder="Budget (FBu)"
+              className="rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-[#191B1E] px-3 py-2 text-sm font-mono"
+            />
           </div>
           <div className="grid grid-cols-5 gap-2">
             {MEDIA_PRESETS.map((p) => (
-              <button key={p.id} type="button" onClick={() => setCoverUrl(p.url)} className={`aspect-square rounded-md overflow-hidden border-2 ${coverUrl === p.url ? 'border-[#C92335]' : 'border-transparent'}`}>
+              <button
+                key={p.id}
+                type="button"
+                onClick={() => setCoverUrl(p.url)}
+                className={`aspect-square rounded-md overflow-hidden border-2 ${
+                  coverUrl === p.url ? 'border-[#C92335]' : 'border-transparent'
+                }`}
+              >
                 <img src={p.url} alt={p.label} className="w-full h-full object-cover" />
               </button>
             ))}
           </div>
-          <textarea rows={3} value={description} onChange={(e) => setDescription(e.target.value)} placeholder="Description..." className="w-full rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-[#191B1E] p-3 text-sm" />
+          <textarea
+            rows={3}
+            maxLength={1500}
+            value={description}
+            onChange={(e) => setDescription(e.target.value)}
+            placeholder={pick('Description...', 'Description...', 'Insiguro...')}
+            className="w-full rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-[#191B1E] p-3 text-sm"
+          />
           <div className="flex justify-end gap-2">
-            <button type="button" onClick={() => setCreateOpen(false)} className="px-4 py-2 text-sm rounded-lg border border-neutral-300 dark:border-neutral-700">{t('common.cancel')}</button>
-            <button type="submit" className="px-5 py-2 text-sm font-medium rounded-lg bg-[#C92335] text-white">{t('common.create')}</button>
+            <button
+              type="button"
+              onClick={() => {
+                setFormOpen(false);
+                setEditingEvent(null);
+              }}
+              className="px-4 py-2 text-sm rounded-lg border border-neutral-300 dark:border-neutral-700"
+            >
+              {t('common.cancel')}
+            </button>
+            <button
+              type="submit"
+              disabled={saving}
+              className="px-5 py-2 text-sm font-medium rounded-lg bg-[#C92335] hover:bg-[#B51F2C] text-white disabled:opacity-50"
+            >
+              {saving
+                ? t('common.loading')
+                : editingEvent
+                  ? pick('Save Changes', 'Enregistrer', 'Bika impinduka')
+                  : t('common.create')}
+            </button>
           </div>
         </form>
       </Modal>
     </div>
   );
 }
+

@@ -63,7 +63,7 @@ export function clearAppCache(): number {
   return removed;
 }
 
-export type CachedEntityType = 'posts' | 'events' | 'announcements' | 'projects';
+export type CachedEntityType = 'posts' | 'events' | 'announcements' | 'projects' | 'gallery';
 
 export function removeItemFromLocalCaches(
   entity: CachedEntityType,
@@ -129,6 +129,10 @@ export function removeItemFromLocalCaches(
     pruneArrayKey('events_v1');
   } else if (entity === 'projects') {
     pruneArrayKey('projects_v1');
+  } else if (entity === 'announcements') {
+    pruneArrayKey('announcements_v1');
+  } else if (entity === 'gallery') {
+    pruneArrayKey('gallery_v1');
   }
 }
 

@@ -34,6 +34,8 @@ import { PostCard } from '../components/social/PostCard';
 import { UserProfile } from '../components/social/UserProfile';
 import { useApp } from '../context/AppContext';
 import { BRAND_ASSETS } from '../lib/assets';
+import { getEventMonthShort, navigateToEvent } from '../lib/eventUtils';
+import { timestampToMillis } from '../components/social/textFormat';
 import { db } from '../lib/firebase';
 import {
   getCachedLikedIds,
@@ -47,6 +49,7 @@ import {
   writeCache,
 } from '../lib/readCache';
 import { notifyLocalRecordDeleted, readSqliteCollection } from '../lib/sqliteDb';
+import { pullSqlSnapshotToSqlite } from '../lib/sqlSync';
 import type { AnnouncementItem, EventItem, MemberPublic, PostItem } from '../lib/types';
 
 type FeedFilter =
@@ -131,8 +134,24 @@ export function CommunityView() {
     }
   }, []);
 
-  // Main unified feed listener (single source of truth: posts collection)
+  // Main unified feed listener (pulls shared Cloud SQL snapshot first so all visitors & admins see consistent posts)
   useEffect(() => {
+    let active = true;
+    const hydrateSharedPosts = async () => {
+      try {
+        const scope = user ? (isAdmin ? 'admin' : 'user') : 'public';
+        const sqlSnap = await pullSqlSnapshotToSqlite(scope);
+        if (active && sqlSnap && Array.isArray(sqlSnap.posts) && sqlSnap.posts.length > 0) {
+          setPublicPosts(sqlSnap.posts);
+          writeCache('community_posts_v1', sqlSnap.posts.slice(0, 20));
+          setLoading(false);
+        }
+      } catch {
+        // non-fatal
+      }
+    };
+    void hydrateSharedPosts();
+
     const q = user
       ? query(
           collection(db, 'posts'),
@@ -151,8 +170,10 @@ export function CommunityView() {
       (snap) => {
         markFirestoreHealthy();
         const list = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<PostItem, 'id'>) }));
-        setPublicPosts(list);
-        writeCache('community_posts_v1', list.slice(0, 20));
+        if (list.length > 0) {
+          setPublicPosts(list);
+          writeCache('community_posts_v1', list.slice(0, 20));
+        }
         setLoading(false);
       },
       (err) => {
@@ -160,8 +181,11 @@ export function CommunityView() {
         setLoading(false);
       }
     );
-    return unsub;
-  }, [user, feedLimit]);
+    return () => {
+      active = false;
+      unsub();
+    };
+  }, [user, isAdmin, feedLimit]);
 
   // React instantly to profile/cover updates
   useEffect(() => {
@@ -220,7 +244,7 @@ export function CommunityView() {
           events?: EventItem[];
           announcements?: AnnouncementItem[];
           members?: MemberPublic[];
-        }>(user ? 'dashboard_member' : 'dashboard_public') ||
+        }>(user ? (isAdmin ? 'dashboard_admin' : 'dashboard_user') : 'dashboard_public') ||
         readCacheStale<{
           events?: EventItem[];
           announcements?: AnnouncementItem[];
@@ -331,7 +355,7 @@ export function CommunityView() {
       map.set(p.id, p);
     }
     const sorted = Array.from(map.values()).sort(
-      (a, b) => (b.createdAt?.toMillis?.() || 0) - (a.createdAt?.toMillis?.() || 0)
+      (a, b) => timestampToMillis(b.createdAt) - timestampToMillis(a.createdAt)
     );
     const seenContent = new Set<string>();
     const unique: PostItem[] = [];
@@ -926,30 +950,40 @@ export function CommunityView() {
           <div className="flex items-center justify-between">
             <h2 className="font-display text-sm font-bold flex items-center gap-2">
               <CalendarDays className="w-4 h-4 text-[#C92335]" />
-              Upcoming Events
+              {language === 'fr'
+                ? 'Événements à Venir'
+                : language === 'rn'
+                  ? 'Ibirori biri imbere'
+                  : 'Upcoming Events'}
             </h2>
             <button
               type="button"
               onClick={() => setActiveView('activities')}
               className="text-xs text-[#168447] hover:underline"
             >
-              View all
+              {language === 'fr' ? 'Tout voir' : language === 'rn' ? 'Raba vyose' : 'View all'}
             </button>
           </div>
           {upcomingEvents.length === 0 ? (
-            <p className="text-xs text-neutral-500">No upcoming events posted yet.</p>
+            <p className="text-xs text-neutral-500">
+              {language === 'fr'
+                ? 'Aucun événement à venir pour le moment.'
+                : language === 'rn'
+                  ? 'Nta birori birategekanwa.'
+                  : 'No upcoming events posted yet.'}
+            </p>
           ) : (
             <div className="space-y-3">
               {upcomingEvents.map((ev) => (
                 <button
                   key={ev.id}
                   type="button"
-                  onClick={() => setActiveView('activities')}
+                  onClick={() => navigateToEvent(ev.id, setActiveView)}
                   className="w-full text-left flex items-center gap-3 group"
                 >
                   <div className="w-11 h-11 rounded-lg bg-[#C92335]/10 text-[#C92335] flex flex-col items-center justify-center shrink-0 font-mono">
                     <span className="text-[10px] leading-none uppercase">
-                      {ev.date?.slice(5, 7) || '--'}
+                      {getEventMonthShort(ev.date, language)}
                     </span>
                     <span className="text-sm font-bold leading-tight">
                       {ev.date?.slice(8, 10) || '--'}
