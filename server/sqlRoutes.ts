@@ -34,6 +34,7 @@ import {
   requireSqlAuth,
   type SqlAuthRequest,
 } from '../src/middleware/auth.ts';
+import { ensureSqlSeededOnce } from './sqlSeed.ts';
 
 const SUPER_ADMIN_EMAIL = 'pequenakiduga1@gmail.com';
 const ALLOWED_COLLECTIONS = new Set<SqlCollectionName>([
@@ -79,9 +80,12 @@ function handleRouteError(res: Response, label: string, error: unknown) {
 }
 
 export function registerSqlRoutes(app: Express): void {
+  void ensureSqlSeededOnce();
+
   // Full authorized snapshot in one round-trip for SQLite offline hydration
   app.get('/api/v1/sql/sync/snapshot', optionalSqlAuth, async (req: SqlAuthRequest, res) => {
     try {
+      await ensureSqlSeededOnce();
       const hasUser = Boolean(req.authUser);
       const admin = isAdminUser(req);
       if (req.authUser) {

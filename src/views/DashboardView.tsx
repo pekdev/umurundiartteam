@@ -262,27 +262,13 @@ export function DashboardView() {
         }
         return;
       }
-      if (isQuotaExceededRecently()) {
-        if (opts?.manual && isAdmin) {
-          toast(
-            pick(
-              'Database quota reached — using local SQLite snapshot.',
-              'Quota atteint — utilisation de la copie locale SQLite.',
-              'Quota yaheze — dukoresha amakuru ya SQLite.'
-            ),
-            'info'
-          );
-        }
-        return;
-      }
-
       if (opts?.manual) setSyncing(true);
       const cacheKey = `dashboard_${currentScope}`;
 
       try {
-        // 1. Try Cloud SQL PostgreSQL first (shared source of truth across all visitors & admins, 0 Firestore reads).
-        // When an admin clicks manual Sync, refresh straight from Firestore and propagate updates to Cloud SQL.
-        const skipSqlFirst = Boolean(opts?.manual && user && isAdmin);
+        // 1. Always try Cloud SQL PostgreSQL first (shared source of truth, 0 Firestore reads).
+        // Even if Firestore is over quota, Cloud SQL keeps the dashboard populated.
+        const skipSqlFirst = Boolean(opts?.manual && user && isAdmin && !isQuotaExceededRecently());
         const sqlSnap = skipSqlFirst ? null : await pullSqlSnapshotToSqlite(currentScope);
         const sqlHasData = Boolean(
           sqlSnap &&
@@ -335,6 +321,20 @@ export function DashboardView() {
                 'Amakuru yasangiwe yabitswe muri SQLite.'
               ),
               'success'
+            );
+          }
+          return;
+        }
+
+        if (isQuotaExceededRecently()) {
+          if (opts?.manual && isAdmin) {
+            toast(
+              pick(
+                'Database quota reached — using local SQLite snapshot.',
+                'Quota atteint — utilisation de la copie locale SQLite.',
+                'Quota yaheze — dukoresha amakuru ya SQLite.'
+              ),
+              'info'
             );
           }
           return;
